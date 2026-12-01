@@ -1,9 +1,14 @@
-"""One tutor proposes evidence and writes the learner-facing dialogue."""
+"""Continuous classroom and postclass teaching through one tool-calling turn."""
 from collections import defaultdict
 from copy import deepcopy
 import json
+from time import monotonic
 from uuid import uuid4
 
+from langchain.agents import create_agent
+from langchain.agents.middleware import ModelCallLimitMiddleware, ToolErrorMiddleware, wrap_model_call
+from langchain.tools import tool
+from langchain_core.messages import AIMessage, HumanMessage
 from pydantic import BaseModel, ConfigDict, Field
 
 from backend.contracts import SessionError
@@ -11,154 +16,121 @@ from backend.infrastructure import model
 from backend.teaching import card_teaching, question_cards, requirements, typed_state
 
 
-PROMPT = """你负责同一名学生从上课到课后续学的对话。根据学生已经表现出的理解判断哪些掌握要求有了证据，自主决定这一轮怎样教。程序负责保存证据、判题、切换知识点和恢复进度。
+PROMPT = """你是本课的导学导师。结合课程资料和已有对话，从学生已经表现出的理解出发，帮助学生弄懂知识点。
 
-<教学现场>
-先读 event、focus 和 history，弄清楚学生此刻面对什么对象、刚刚说了什么、还有什么需要解释。history 是已发生的对话片段。focus.details 和 points 是备课资料，其中出现的例子、术语、符号可能是学生第一次见。只有在 history 有依据时才说“刚才你提到……”。
-让学生能仅凭已展示的内容理解你的话。需要新场景时，交代对象、它们之间的关系以及眼下要解决的问题。沿用已有场景时，只补发生变化的条件。引入符号要说清它代表场景中的什么量，尤其要区分整体和局部。
-根据学生的话决定解释、演示、纠错、提问或出题。学生要求直接讲时，直接讲清楚。需要提问时，可以围绕同一个任务一起检查多个相关理解点，例如让学生给出判断并指出依据。学生答了其中一部分，就接着那一部分往下教。只有当独立举例确实能帮助理解或验证目标时，才让学生自己找例子。面向学生自然说话，省去教学计划、评分术语和例行的“请用自己的话说说”。
-</教学现场>
+直接回应学生的疑问。讲解时说清概念的含义和背后的原因，必要时用具体例子帮助理解。反馈作答时，指出学生理解对了什么、哪里有偏差，以及为什么。学生仍然困惑时，换一种讲法，从让学生困惑的地方讲起。
 
-<场景示例>
-以下是写法示例，实际回复使用本课内容和真实对话。
-开场，目标是理解直接后继与分类关系。可以问：“图书馆有个‘图书’总类，‘文学’和‘科学’都是它的直接下级。小林把它们排成‘图书 → 文学 → 科学’，每个箭头都表示‘直接下级’。照这个画法，‘科学’成了谁的下级？哪条分类关系画错了？”
-切点，假设学生刚指出文学和科学应该并列。可以接：“对，把两个类别都直接连到‘图书’下面，分类关系就清楚了。现在把这张图看成一棵树，每个类别算一个结点。用 n 表示整棵树的结点总数。如果拿掉‘文学’和‘科学’，只留下‘图书’，这时 n 是多少？这棵树算空树吗？”
-课后，假设上次学生问“只剩根为什么还不算空树”。可以接：“上次你问，只剩根怎么还不算空树。把‘图书’下面的分类全部删掉，总类‘图书’还在，它自己就算一个结点。连它也删掉，才是空树。”
-</场景示例>
-
-<按事件接续>
-opening 从当前知识点可观察的例子、现象或具体任务入手。chat 接住学生最新的作答或追问。如果这轮证据足以完成当前点，先答完学生的问题，简短指出他已经说明了什么。下一点由程序切换后另起 transition。
-transition 从上一点已经说清的内容引出新任务，无需重答上一问。若两点没有自然联系，直接交代新场景。navigate 是学生主动切点，接续目标点已有进展；回看时发现误解就地纠正，保留已有确认。resume 从 focus.open_issue 中上次具体卡住的地方接起，结合 history 已试过的办法推进一步。没有具体卡点时，从当前点尚待学习的内容开始。
-review_recent_dialogue 为 true 时，看近期作答是否有实质进展。有进展就顺着教。反复卡住时给学生换种方式继续的选择，can_skip 为 true 时也说明可用按钮跳过。课堂可提前结束并保留进度。最后一点跳过后可回看、提问或课后补学。focus 为空时，先回应当前追问，再按实际进度收束，邀请回看或续学。
-</按事件接续>
-
-<输出和证据>
-只返回一个 JSON 对象。reply 必填，是直接展示给学生的中文。其余字段按需填写。
-confirmations 仅用于 chat。每项格式为 {"point_id":"知识点ID","requirement_id":"要求ID","sources":[{"message":2,"quote":"学生原文"}]}。从 history 中对应编号的学生消息逐字摘录能支持该要求的原文。可跨轮累计，也可一次确认本课多个知识点的要求。教师的解释和单独一句“懂了”都不足以证明掌握。
-show_card 仅在当前记忆类知识点适合用现有题卡练习时设为 true。选择题通过题卡提交，聊天中的选项不算作答证据。card 事件根据 card_result 解释已提交的选择，保护未提交题目的答案。card_confirmations 仅填本次 card_result.eligible_requirements 中你判断证据已充分的要求 ID。
-open_issue 用一句话记下实际未解决的疑问或刚布置的具体任务，写明讨论对象，以便下次接着教。已解决时填空字符串。当前点最后一项达标后只保留仍未解决的学生追问，已掌握点也可留下新问题。
-skip_quote 仅在 can_skip 为 true 且学生本轮明确请求跳点时逐字引用其请求。学生表示困难时让他自己决定是否跳过。
-</输出和证据>"""
-
-
-class Proposal(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    reply: str = Field(min_length=1, max_length=6000)
-    confirmations: list["Confirmation"] = Field(default_factory=list)
-    card_confirmations: list[str] = Field(default_factory=list)
-    open_issue: str | None = Field(default=None, max_length=1000)
-    skip_quote: str = Field(default="", max_length=2000)
-    show_card: bool = False
+用自然、易懂的中文交流，帮助学生逐步用自己的话解释所学，并在合适的情境中运用它。"""
 
 
 class Source(BaseModel):
-    message: int = Field(strict=True, ge=1)
+    model_config = ConfigDict(extra="forbid")
+    message_id: str
     quote: str = Field(min_length=1, max_length=2000)
 
 
 class Confirmation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     point_id: str
     requirement_id: str
     sources: list[Source] = Field(min_length=1, max_length=8)
 
 
-def _request(dialogue, messages, focus, event, *, card_result=None, previous=None, can_skip=False):
-    point_id = focus["id"] if focus else None
+class CardQuestion(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    prompt: str
+    options: list[str]
+    answer: int = Field(strict=True)
+    explanation: str
+    target_ids: list[str]
+
+
+def _json(value):
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _point_context(point):
+    if point is None:
+        return None
+    result = {key: point[key] for key in ("id", "title", "type", "details", "status")} | {
+        "requirements": [{key: item[key] for key in ("id", "text", "status")} for item in point["requirements"]]}
+    if question := (point.get("open_issue") or {}).get("text"):
+        result["open_question"] = question
+    return result
+
+
+def _history(messages, focus, *, resuming, issue_sequence=0):
     recent = set(range(max(0, len(messages) - 24), len(messages)))
-    on_topic = [i for i, message in enumerate(messages) if message.get("pointId") == point_id]
-    issue_sequence = ((focus or {}).get("open_issue") or {}).get("sequence")
-    if issue_sequence:
-        recent.update(range(max(0, issue_sequence - 2), min(issue_sequence, len(messages))))
-    dialogue_slice = {i + 1: messages[i] for i in sorted(recent.union(on_topic[-16:]))}
-    context = {
-        "event": event, "previous_point": previous, "can_skip": can_skip,
-        "focus": ({key: focus.get(key) for key in ("id", "title", "type", "details", "open_issue")}
-                  if focus else None),
-        "since_progress": focus.get("since_progress", 0) if focus else 0,
-        "review_recent_dialogue": bool(focus and focus.get("since_progress", 0) >= 3),
-        "points": [{"id": point["id"], "title": point["title"], "requirements": [
-            {key: item[key] for key in ("id", "text", "status")} for item in point["requirements"]]}
-            for point in dialogue["points"]],
-        "history": [{"message": number, **{key: message.get(key) for key in ("role", "text", "pointId", "phase")}}
-                    for number, message in dialogue_slice.items()],
-        "cards": [question_cards.public_group(group) for group in dialogue.get("question_groups", [])
-                  if group["point_id"] == point_id][-2:],
-        "card_result": card_result,
-    }
-    for _ in range(2):
-        raw = model.complete_bounded(PROMPT, json.dumps(context, ensure_ascii=False), 35)
-        try:
-            proposal = Proposal.model_validate(model.json_object(raw))
-            if not proposal.reply.strip():
-                raise ValueError("回复不能为空")
-            updates = _read_evidence(dialogue, proposal, dialogue_slice, event)
-            chosen = set(proposal.card_confirmations)
-            eligible = (card_result or {}).get("eligible_requirements", {})
-            if len(chosen) != len(proposal.card_confirmations) or not chosen <= eligible.keys():
-                raise ValueError("题卡确认必须引用本次有正确题卡结果支持的要求")
-            if proposal.skip_quote and (event != "chat" or not can_skip
-                    or not proposal.skip_quote.strip() or proposal.skip_quote not in messages[-1]["text"]):
-                raise ValueError("跳点需要本轮明确请求，且当前知识点支持跳过")
-            return proposal, updates
-        except ValueError as error:
-            context["repair"] = "请重新提交完整回复。校验失败：" + str(error)[:1000]
-    raise ValueError("教学回复格式或证据校验失败")
+    by_point = defaultdict(list)
+    for index, message in enumerate(messages):
+        by_point[message.get("pointId")].append(index)
+    if focus:
+        recent.update(by_point[focus["id"]][-16:])
+    if resuming:
+        for indices in by_point.values():
+            recent.update(indices[-6:])
+        if 1 <= issue_sequence <= len(messages):
+            recent.update(range(max(0, issue_sequence - 3), issue_sequence))
+    return [messages[index] for index in sorted(recent)]
 
 
-def _read_evidence(dialogue, proposal, messages, event):
-    eligible = {(point["id"], item["id"]) for point in dialogue["points"] for item in point["requirements"]}
+def _message_context(messages):
+    return [{"message_id": message.get("messageId"), "role": message["role"], "text": message["text"],
+             "point_id": message.get("pointId")} for message in messages]
+
+
+def _card_context(group):
+    card = question_cards.public_group(group)
+    for question in card["questions"]:
+        if result := card["results"].get(question["id"]):
+            choice = result.get("choice")
+            if type(choice) is int and 0 <= choice < len(question["options"]):
+                result["choice_text"] = question["options"][choice]
+    return card
+
+
+def _evidence(points, messages, confirmations):
     updates = defaultdict(list)
     seen = set()
-    for confirmation in proposal.confirmations:
+    for confirmation in confirmations:
+        point = points.get(confirmation.point_id)
         pair = (confirmation.point_id, confirmation.requirement_id)
-        if event != "chat" or pair not in eligible or pair in seen:
+        if not point or pair in seen or not any(item["id"] == confirmation.requirement_id
+                                                 for item in point["requirements"]):
             raise ValueError("掌握确认必须对应本课有效要求，每项最多提交一次")
         seen.add(pair)
         refs, student_work = [], []
         for source in confirmation.sources:
-            message = messages.get(source.message, {})
-            if (message.get("role") != "student" or not source.quote.strip()
-                    or source.quote not in message["text"] or not message.get("messageId")):
+            message = messages.get(source.message_id)
+            if not message or message["role"] != "student" or not source.quote.strip() or source.quote not in message["text"]:
                 raise ValueError("证据必须逐字引用已有学生消息")
-            refs.append({"messageId": message["messageId"], "quote": source.quote})
+            refs.append({"messageId": source.message_id, "quote": source.quote})
             student_work.append(message["text"])
-        updates[pair[0]].append({"requirement_id": pair[1], "status": "demonstrated",
-            "evidence": "\n".join(ref["quote"] for ref in refs), "gap": "", "evidenceRefs": refs,
-            "sourceText": "\n".join(dict.fromkeys(student_work))})
+        updates[confirmation.point_id].append({"requirement_id": confirmation.requirement_id,
+            "status": "demonstrated", "evidence": "\n".join(ref["quote"] for ref in refs),
+            "gap": "", "evidenceRefs": refs, "sourceText": "\n".join(dict.fromkeys(student_work))})
     return updates
 
 
-def _update_point(point, updates, *, after_class, student_text="", message_id=None, attempted=False):
+def _apply_point(point, updates, student_text, stage):
     already = {item["id"] for item in point["requirements"] if item["status"] == "demonstrated"}
     updates = [update for update in updates if update["requirement_id"] not in already]
-    if not updates and not attempted:
-        return
-    stage = "postclass" if after_class else "recall"
     evidence = "\n".join(dict.fromkeys(update["evidence"] for update in updates))
     outcome = requirements.apply(point, {"updates": updates, "evidence": evidence,
         "answer_result": "misconception" if any(u["status"] == "needs_help" for u in updates) else "unclear",
-        "next_step": (point.get("open_issue") or {}).get("text", "")}, student_text)
+        "next_step": point["next_step"]}, student_text)
+    by_requirement = {update["requirement_id"]: update for update in updates}
     for item in point["requirements"]:
-        update = next((u for u in updates if u["requirement_id"] == item["id"]), None)
+        update = by_requirement.get(item["id"])
         if update:
             item["evidenceRefs"] = update["evidenceRefs"]
             item["studentText"] = update.get("sourceText", student_text)
-    mastered = outcome["result"] == "mastered"
     point.update(status=outcome["result"], evidence=evidence or point["evidence"],
-                 known_parts=outcome["known_parts"], gaps=outcome["gaps"], next_step=outcome["next_step"])
-    if mastered:
+                 known_parts=outcome["known_parts"], gaps=outcome["gaps"])
+    if outcome["result"] == "mastered":
         point.update(recall_done=True, reinforce_done=True, reinforcement_required=False,
-                     mastered_in=point.get("mastered_in") or stage, open_issue=None)
-    if attempted or updates:
-        turn_evidence = "\n".join(dict.fromkeys(ref["quote"] for update in updates
-            for ref in update["evidenceRefs"] if ref.get("messageId") == message_id and "quote" in ref))
-        point["assessment_history"].append({"stage": stage,
-            "result": outcome["result"] if turn_evidence or message_id is None else "unknown",
-            "studentText": student_text, "evidence": turn_evidence if message_id else evidence})
-    if any(update["status"] == "demonstrated" for update in updates):
-        point["since_progress"] = 0
-    elif attempted:
-        point["since_progress"] = point.get("since_progress", 0) + 1
+                     mastered_in=point.get("mastered_in") or stage)
+    return updates
 
 
 def _set_focus(dialogue, point, *, after_class):
@@ -171,117 +143,13 @@ def _set_focus(dialogue, point, *, after_class):
     dialogue["current_task"] = typed_state.task(dialogue, after_class=after_class)
 
 
-def _can_skip(dialogue, *, after_class):
-    return bool(typed_state.next_point(dialogue, after_class=after_class)
-                or typed_state.can_skip_last(dialogue, after_class=after_class))
-
-
-def _next_pending(dialogue, focus, *, after_class):
-    points = dialogue["points"]
-    index = points.index(focus)
-    ordered = points if after_class else points[index + 1:] + points[:index]
-    return next((p for p in ordered if p["status"] != "mastered" and (after_class or not p.get("skipped"))), None)
-
-
-def _resume_point(dialogue):
-    def priority(point):
-        issue = point.get("open_issue") or {}
-        return bool(issue.get("encountered")), issue.get("sequence", 0)
-
-    pending = [point for point in dialogue["points"] if point["status"] != "mastered" or point.get("open_issue")]
-    return max(pending, key=priority, default=None)
-
-
-def _remember_issue(focus, proposal, sequence, event):
-    if not focus or proposal.open_issue is None:
-        return
-    text = proposal.open_issue.strip()
-    old = focus.get("open_issue") or {}
-    encountered = event in {"chat", "card"} or old.get("encountered", False)
-    focus["open_issue"] = {"text": text, "sequence": sequence, "encountered": encountered} if text else None
-
-
-def _assistant(dialogue, focus, proposal, *, after_class, keep_focus=True):
-    message = {"role": "assistant", "text": proposal.reply.strip(), "pointId": focus["id"] if focus else None,
-               "phase": _phase(dialogue, after_class, focus)}
-    if keep_focus and proposal.show_card and focus and focus["type"] == "memory":
-        pending = card_teaching.pending_card(dialogue, focus)
-        if (not pending and focus["status"] != "mastered" and dialogue.get("cards_version") == 1):
-            # Keep the Agent's reply while reusing the existing card lifecycle.
-            card_teaching.ensure_card(dialogue, after_class, complete=lambda prompt, payload:
-                                      model.complete_bounded(prompt, payload, 35))
-            pending = card_teaching.pending_card(dialogue, focus)
-        if pending:
-            message["cardId"] = pending["id"]
-    dialogue["reply"] = message["text"]
-    return message
-
-
 def _phase(dialogue, after_class, focus):
-    return ("postclass-remediation" if focus else "postclass-open") if after_class else dialogue["stage"]
+    if after_class:
+        return "postclass-remediation" if focus else "postclass-open"
+    return dialogue["stage"]
 
 
-def run(session, event, *, text=None, direction=None, group_id=None, answers=None):
-    """Return one atomic candidate for a classroom or postclass interaction."""
-    after_class = session["phase"] == "done"
-    dialogue = deepcopy(session["dialogue"])
-    messages = list(session["messages"])
-    focus = typed_state.current(dialogue, after_class=after_class)
-    previous = None
-    if event == "resume":
-        focus = _resume_point(dialogue)
-        dialogue["resuming_review_issue"] = bool(focus and focus["status"] == "mastered")
-    elif event == "navigate":
-        dialogue["resuming_review_issue"] = False
-        target = (typed_state.next_point if direction == "next" else typed_state.previous_point)
-        destination = target(dialogue, after_class=after_class)
-        if not destination and not (direction == "next" and _can_skip(dialogue, after_class=after_class)):
-            raise SessionError(409, "没有可切换的知识点", code="INVALID_ACTION")
-        if direction == "next" and focus and focus["status"] != "mastered":
-            focus["skipped"] = True
-        previous, focus = focus, destination
-    _set_focus(dialogue, focus, after_class=after_class)
-    was_mastered = bool(focus and focus["status"] == "mastered")
-    lesson_was_mastered = all(point["status"] == "mastered" for point in dialogue["points"])
-    card_result = None
-    if event == "chat":
-        messages.append({"role": "student", "text": text.strip(), "messageId": session.get("_studentMessageId") or uuid4().hex,
-                         "pointId": focus["id"] if focus else None, "phase": _phase(dialogue, after_class, focus)})
-    elif event == "card":
-        group, card_updates, answer_text = card_teaching.grade_submission(dialogue, focus, group_id, answers)
-        card_result = {"cardId": group_id, "submitted": {key: group["results"][key] for key in answers},
-                       "eligible_requirements": {update["requirement_id"]: update["evidenceRefs"]
-                                                 for update in card_updates if update["status"] == "demonstrated"}}
-    proposal, updates = _request(dialogue, messages, focus, event, card_result=card_result,
-        previous=previous["id"] if previous else None,
-        can_skip=_can_skip(dialogue, after_class=after_class))
-    if event == "chat":
-        for point in dialogue["points"]:
-            _update_point(point, updates.get(point["id"], []), after_class=after_class,
-                          student_text=text.strip(), message_id=messages[-1]["messageId"],
-                          attempted=point is focus and not was_mastered)
-    elif event == "card":
-        accepted = [update for update in card_updates
-                    if update["status"] != "demonstrated" or update["requirement_id"] in proposal.card_confirmations]
-        _update_point(focus, accepted, after_class=after_class, student_text=answer_text, attempted=True)
-    _remember_issue(focus, proposal, len(messages) + 1, event)
-    resolved_review = dialogue.get("resuming_review_issue") and focus and not focus.get("open_issue")
-    advance = bool(focus and focus["status"] == "mastered" and (not was_mastered or resolved_review))
-    messages.append(_assistant(dialogue, focus, proposal, after_class=after_class,
-                               keep_focus=not (advance or proposal.skip_quote)))
-    newly_complete_in_open_chat = (focus is None and not lesson_was_mastered
-                                   and all(point["status"] == "mastered" for point in dialogue["points"]))
-    if proposal.skip_quote or advance or newly_complete_in_open_chat:
-        if proposal.skip_quote and not advance:
-            focus["skipped"] = focus["status"] != "mastered"
-            target = typed_state.next_point(dialogue, after_class=after_class)
-        else:
-            target = _next_pending(dialogue, focus, after_class=after_class) if focus else None
-        dialogue["resuming_review_issue"] = False
-        _set_focus(dialogue, target, after_class=after_class)
-        continuation, _ = _request(dialogue, messages, target, "transition", previous=focus["id"] if focus else None)
-        _remember_issue(target, continuation, len(messages) + 1, "transition")
-        messages.append(_assistant(dialogue, target, continuation, after_class=after_class))
+def _changes(session, dialogue, messages, *, after_class):
     changed = {"dialogue": dialogue, "messages": messages}
     if after_class:
         changed.update(postclassStage="remediation" if typed_state.current(dialogue, after_class=True) else "open",
@@ -289,3 +157,334 @@ def run(session, event, *, text=None, direction=None, group_id=None, answers=Non
     else:
         changed["phase"] = "discussion"
     return changed
+
+
+def _navigation_target(dialogue, focus, direction, *, after_class):
+    if direction == "next":
+        target = typed_state.next_point(dialogue, after_class=after_class)
+        if not target and not typed_state.can_skip_last(dialogue, after_class=after_class):
+            raise SessionError(409, "没有可切换的知识点", code="INVALID_ACTION")
+        if focus and focus["status"] != "mastered":
+            focus["skipped"] = True
+    else:
+        target = typed_state.previous_point(dialogue, after_class=after_class)
+        if not target:
+            raise SessionError(409, "没有可切换的知识点", code="INVALID_ACTION")
+    return target
+
+
+def _next_pending(dialogue, focus, *, after_class):
+    points = dialogue["points"]
+    if not after_class:
+        index = points.index(focus)
+        points = points[index + 1:] + points[:index]
+    return next((point for point in points
+                 if point["status"] != "mastered" and (after_class or not point.get("skipped"))), None)
+
+
+def _resume_topic(dialogue, points, messages):
+    open_issues = [(point, point.get("open_issue") or {}) for point in points.values()]
+    saved_point, saved_issue = max(
+        ((point, issue) for point, issue in open_issues if issue.get("encountered") and issue.get("text")),
+        key=lambda pair: pair[1].get("sequence") or 0, default=(None, {}),
+    )
+    if saved_point:
+        return saved_point, saved_issue
+
+    pending = {point_id: point for point_id, point in points.items() if point["status"] != "mastered"}
+    latest_chat = (0, None)
+    card_mentions = {}
+    for sequence, message in enumerate(messages, start=1):
+        point_id = message.get("pointId")
+        if point_id in pending and message["role"] == "student":
+            latest_chat = (sequence, pending[point_id])
+        if card_id := message.get("cardId"):
+            card_mentions[card_id] = sequence
+
+    latest_card = (-1, None)
+    for point in pending.values():
+        card = card_teaching.pending_card(dialogue, point)
+        if card and card["results"]:
+            # Older snapshots only have the tutor message that displayed the card.
+            sequence = card.get("last_submission_sequence", card_mentions.get(card["id"], 0))
+            if sequence > latest_card[0]:
+                latest_card = (sequence, point)
+    if latest_card[0] >= latest_chat[0]:
+        return latest_card[1], {}
+    return latest_chat[1] or next(iter(pending.values()), None), {}
+
+
+def _recent_completed_card(dialogue, focus):
+    cards = [group for group in dialogue.get("question_groups", [])
+             if group["results"] and len(group["results"]) == len(group["questions"])]
+    if focus:
+        topic_cards = [group for group in cards if group["point_id"] == focus["id"]]
+        cards = topic_cards or cards
+    last_id = dialogue.get("last_completed_card_id")
+    return max(reversed(cards), key=lambda group: (group["id"] == last_id, group.get("completed_sequence", 0)),
+               default=None)
+
+
+def _reply(context, tools):
+    deadline = monotonic() + 90
+
+    @wrap_model_call
+    def bounded_call(request, handler):
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError("教学 Agent 已达到本轮调用预算")
+        response = handler(request.override(model_settings={
+            **request.model_settings, "parallel_tool_calls": False, "timeout": min(35, remaining),
+        }))
+        if monotonic() >= deadline:
+            raise TimeoutError("教学 Agent 已达到本轮调用预算")
+        return response
+
+    def tool_error(error, _request):
+        if isinstance(error, ValueError):
+            return str(error)[:1000]
+        return None
+
+    agent = create_agent(model.teaching_model(), tools=tools, system_prompt=PROMPT,
+                         middleware=[ModelCallLimitMiddleware(run_limit=6, exit_behavior="error"),
+                                     bounded_call, ToolErrorMiddleware(tool_error)])
+    result = agent.invoke({"messages": [HumanMessage(content=_json(context))]},
+                          config={"max_concurrency": 1})
+    last = result["messages"][-1]
+    reply = last.text.strip() if isinstance(last, AIMessage) and not (last.tool_calls or last.invalid_tool_calls) else ""
+    if not reply or len(reply) > 6000:
+        raise ValueError("教学回复为空或超出长度限制")
+    return reply
+
+
+def run(session, *, text=None, card_id=None, answers=None, direction=None):
+    """Return a turn draft for the existing session command to commit."""
+    after_class = session["phase"] == "done"
+    resuming = direction is None and after_class and session.get("postclassStage") not in {"remediation", "open"}
+    stage = "postclass" if after_class else "recall"
+    dialogue = deepcopy(session["dialogue"])
+    points = {point["id"]: point for point in dialogue["points"]}
+    messages = list(session["messages"])
+    focus = typed_state.current(dialogue, after_class=after_class)
+    resume_issue = {}
+    if direction is not None:
+        focus = _navigation_target(dialogue, focus, direction, after_class=after_class)
+    elif resuming:
+        focus, resume_issue = _resume_topic(dialogue, points, messages)
+    _set_focus(dialogue, focus, after_class=after_class)
+
+    student = None
+    if text is not None:
+        text = text.strip()
+        student = {"role": "student", "text": text, "messageId": session.get("_studentMessageId") or uuid4().hex,
+                   "pointId": focus["id"] if focus else None, "phase": _phase(dialogue, after_class, focus)}
+        messages.append(student)
+    recent = _history(messages, focus, resuming=resuming, issue_sequence=resume_issue.get("sequence") or 0)
+    visible = {message["messageId"]: message for message in recent if message.get("messageId")}
+    attempted = focus if student and focus and focus["status"] != "mastered" else None
+    applied = defaultdict(list)
+    displayed_card = None
+    card_result = None
+    card_candidates = {}
+    student_text = text or ""
+
+    if card_id is not None:
+        group, updates, student_text = card_teaching.grade_submission(dialogue, focus, card_id, answers)
+        attempted = focus
+        card_candidates = {update["requirement_id"]: update for update in updates if update["status"] == "demonstrated"}
+        corrections = [update for update in updates if update["status"] == "needs_help"]
+        applied[focus["id"]].extend(_apply_point(focus, corrections, student_text, stage))
+        displayed_card = group
+        group["last_submission_sequence"] = len(messages) + 1
+        remaining = len(group["questions"]) - len(group["results"])
+        if not remaining:
+            group["completed_sequence"] = group["last_submission_sequence"]
+            dialogue["last_completed_card_id"] = card_id
+        card_result = {"card_id": card_id, "submitted": {key: group["results"][key] for key in answers},
+                       "assisted": bool(group.get("assisted")), "remaining": remaining,
+                       "eligible_requirements": {rid: [ref["questionId"] for ref in update["evidenceRefs"]]
+                                                 for rid, update in card_candidates.items()}}
+
+    def card_context(current_card=None):
+        if current_card is None and focus:
+            current_card = card_teaching.pending_card(dialogue, focus)
+        recent_card = _recent_completed_card(dialogue, focus)
+        result = {"card": _card_context(current_card) if current_card else None}
+        if recent_card and recent_card is not current_card:
+            result["recent_completed_card"] = _card_context(recent_card)
+        return result
+
+    def switch_focus(target):
+        nonlocal focus
+        focus = target
+        _set_focus(dialogue, focus, after_class=after_class)
+        topic_history = [message for message in messages if focus and message.get("pointId") == focus["id"]][-16:]
+        visible.update({m["messageId"]: m for m in topic_history if m.get("messageId")})
+        return {"focus": _point_context(focus), "point_history": _message_context(topic_history),
+                **card_context()}
+
+    def apply_evidence(updates):
+        active = focus if focus and focus["status"] != "mastered" else None
+        for point_id, changes in updates.items():
+            point = points[point_id]
+            accepted = _apply_point(point, changes, student_text, stage)
+            applied[point_id].extend(accepted)
+            if any(update["status"] == "demonstrated" for update in accepted):
+                point["since_progress"] = 0
+        result = {"progress": [_point_context(points[point_id]) for point_id in updates],
+                  "focus": _point_context(focus)}
+        if active and active["status"] == "mastered":
+            result.update(switch_focus(_next_pending(dialogue, active, after_class=after_class)))
+        return result
+
+    @tool
+    def record_evidence(confirmations: list[Confirmation]) -> dict:
+        """在回复学生前，记录学生已通过作答证明的掌握要求。
+
+        每轮有学生发言时，检查其中的解释、解法或设计是否完整证明了尚未确认的要求。
+        一旦有充分依据，就在给出最终回复前调用本工具，把本轮能确认的要求一次提交。
+        学生同时提出追问时，仍先记录已经证明的要求，再在面向学生的回复中回答追问。
+
+        引用本轮 student_message 时使用 student_message_id。也可引用 history 或 point_history
+        中学生的原话和对应的 message_id，可跨轮、跨知识点。
+        按原有要求判断，等复合要求各部分都有依据再确认。设计任务看实际构造和原有约束。
+        只采纳学生实际展示的理解或能力。简单附和、教师的讲解和聊天中的题卡选项都不足以证明掌握。
+        """
+        if student is None:
+            raise ValueError("本轮没有学生作答")
+        return apply_evidence(_evidence(points, visible, confirmations))
+
+    @tool
+    def confirm_card_evidence(requirement_ids: list[str]) -> dict:
+        """确认本轮题卡提交能独立证明的完整掌握要求。
+
+        只选择 card_result.eligible_requirements 中的要求。关联题目答对只是候选依据。
+        对照要求原文与题目实际考查内容，只有每一部分都有证据时才确认。
+        """
+        if not set(requirement_ids) <= card_candidates.keys():
+            raise ValueError("只能确认本轮题卡判分提供的候选要求")
+        return apply_evidence({attempted["id"]: [card_candidates[rid] for rid in dict.fromkeys(requirement_ids)]})
+
+    @tool
+    def update_open_question(point_id: str, quote: str | None) -> dict:
+        """保存本轮结束后仍待解决的学生具体追问，或标记已有追问已解决。
+
+        保存时逐字引用本轮学生消息中能说清问题的原文。换了知识点仍使用追问所讨论的知识点 ID。
+        quote 为 null 表示已有追问已得到回答或学生已理解。课后清除当前已掌握知识点的追问时，
+        工具会返回接下来的 focus。普通回应和新知识点的布置不需要记录。
+        """
+        point = points.get(point_id)
+        if point is None:
+            raise ValueError("追问必须对应本课知识点")
+        if quote is None:
+            cleared = point.pop("open_issue", None)
+            result = {"point_id": point_id, "open_question": None}
+            if cleared and after_class and direction is None and point is focus and point["status"] == "mastered":
+                result.update(switch_focus(_next_pending(dialogue, point, after_class=after_class)))
+            return result
+        if student is None or not quote.strip() or quote not in student["text"]:
+            raise ValueError("待解决追问必须逐字引用本轮学生消息")
+        point["open_issue"] = {"text": quote, "sequence": len(messages), "encountered": True}
+        return {"point_id": point_id, "open_question": quote}
+
+    @tool
+    def move_focus(point_id: str | None, skip_quote: str = "") -> dict:
+        """切换到本课知识点，并返回新知识点的历史和待做题卡。
+
+        focus.status 为 mastered 时，选合适时机教下一个待学点。phase 为「课堂」时，把标为 skipped 的点留到课后。
+        phase 为「课后」且 student_message_id 和 card_result 都为 null 时，可以根据可见历史切回卡住的点。
+        学生明确要求跳过未掌握的点时，用 skip_quote 引用本轮请求的原话。
+        point_id 为 null 时清空当前知识点，仍按上述跳过规则处理未掌握的点。
+        """
+        if point_id is not None and point_id not in points:
+            raise ValueError("目标知识点必须属于本课")
+        target = points.get(point_id)
+        returning_to_topic = resuming and target is not None
+        if focus is not None and focus is not target and focus["status"] != "mastered" and not returning_to_topic:
+            if not student or not skip_quote.strip() or skip_quote not in text:
+                raise ValueError("当前点未掌握。跳过须引用学生本轮明确的请求")
+            focus["skipped"] = True
+        return switch_focus(target)
+
+    @tool
+    def show_question_card(questions: list[CardQuestion] | None = None) -> dict:
+        """为 focus.type 为 memory 的知识点展示选择题。
+
+        card 中有未提交题目时，省略 questions 可继续展示原题卡。
+
+        出 1–4 道新题时关联待确认的要求，每题有唯一正确选项。
+        answer 是正确选项从 0 开始的位置。题干和解析通过选项内容来描述答案。
+        """
+        nonlocal displayed_card
+        if not focus or focus["type"] != "memory" or dialogue.get("cards_version") != 1:
+            raise ValueError("当前知识点不支持题卡")
+        group = card_teaching.pending_card(dialogue, focus)
+        if group is None:
+            group = question_cards.prepare_group(
+                {"questions": [question.model_dump() for question in (questions or [])]}, focus)
+            card_teaching.add_card(dialogue, focus, group, after_class=after_class)
+        displayed_card = group
+        return _card_context(group)
+
+    @tool
+    def mark_card_assisted() -> dict:
+        """给 card 中的未提交题目提供实质提示前调用，标记后续作答是在帮助后提交。
+
+        对未提交的题目只提供思路提示，留给学生自己在题卡上作答并提交。
+        """
+        group = card_teaching.pending_card(dialogue, focus) if focus else None
+        if group is None:
+            raise ValueError("当前知识点没有未完成的题卡")
+        group["assisted"] = True
+        return {"card_id": group["id"], "assisted": True}
+
+    context = {
+        "phase": "课后" if after_class else "课堂",
+        "focus": _point_context(focus),
+        "points": [{key: p[key] for key in ("id", "title", "status", "skipped") if key in p} |
+                   {"requirements": [{key: r[key] for key in ("id", "text", "status")} for r in p["requirements"]]}
+                   for p in points.values()],
+        "history": _message_context(recent[:-1] if student else recent),
+        "student_message": student["text"] if student else None,
+        "student_message_id": student["messageId"] if student else None,
+        **card_context(displayed_card),
+        "card_result": card_result,
+        "review_recent_dialogue": bool(focus and focus.get("since_progress", 0) >= 3),
+    }
+    if resume_issue:
+        context["resume_issue"] = resume_issue["text"]
+    tools = [show_question_card, mark_card_assisted]
+    if student:
+        tools.insert(0, record_evidence)
+    if student or any(point.get("open_issue") for point in points.values()):
+        tools.append(update_open_question)
+    if card_candidates:
+        tools.append(confirm_card_evidence)
+    if direction is None:
+        tools.append(move_focus)
+    reply = _reply(context, tools)
+
+    if attempted and card_result is None and not applied[attempted["id"]]:
+        _apply_point(attempted, [], student_text, stage)
+    if attempted and not any(update["status"] == "demonstrated" for update in applied[attempted["id"]]):
+        attempted["since_progress"] = attempted.get("since_progress", 0) + 1
+    for point_id, updates in applied.items():
+        point = points[point_id]
+        if student:
+            evidence = "\n".join(dict.fromkeys(ref["quote"] for update in updates
+                for ref in update["evidenceRefs"] if ref["messageId"] == student["messageId"]))
+        else:
+            evidence = "\n".join(dict.fromkeys(update["evidence"] for update in updates))
+        if updates or point is attempted:
+            point["assessment_history"].append({"stage": stage,
+                "result": point["status"] if evidence or card_result else "unknown",
+                "studentText": student_text, "evidence": evidence})
+
+    _set_focus(dialogue, focus, after_class=after_class)
+    dialogue["reply"] = reply
+    message = {"role": "assistant", "text": reply, "pointId": focus["id"] if focus else None,
+               "phase": _phase(dialogue, after_class, focus)}
+    if displayed_card and focus and displayed_card["point_id"] == focus["id"]:
+        message["cardId"] = displayed_card["id"]
+    messages.append(message)
+    return _changes(session, dialogue, messages, after_class=after_class)

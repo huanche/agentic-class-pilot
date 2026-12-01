@@ -303,8 +303,6 @@ def feedback(session):
             entries[-1]["requirements"] = requirements.public(point)
         if continuous(state):
             entries[-1]["skipped"] = bool(point.get("skipped"))
-            if point.get("open_issue") and category != "mastered":
-                entries[-1]["suggestion"] = point["open_issue"]["text"]
     counts = {k: sum(p["category"] == k for p in entries) for k in ("mastered", "needs_review", "not_assessed")}
     return {"schemaVersion": 4, "typedTeaching": True, "points": entries, "counts": counts,
             "endedEarly": state.get("completion_reason") == "student_ended_early",

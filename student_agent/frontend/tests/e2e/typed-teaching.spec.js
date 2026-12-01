@@ -55,11 +55,12 @@ async function setup(page, pendingAnswer = false, delayAcknowledgement = false, 
         return route.fulfill({ status: 409, json: { code: "VERSION_CONFLICT", detail: "学习状态已更新，请刷新后重试" } });
       }
       current = { ...current, stateVersion: current.stateVersion + 2 };
-      if (body.type === "submit_answer" && topicDirectory) current = { ...current, agentStage: "reinforce",
+      const classroomAnswer = body.type === "submit_answer" && current.phase === "discussion";
+      if (classroomAnswer && topicDirectory) current = { ...current, agentStage: "reinforce",
         currentTaskPublic: { taskId: "task-reinforce", topicId: "d" },
         messages: [...current.messages, { role: "student", text: body.payload.text, phase: "recall", taskId: "task-1" },
           { role: "assistant", text: "补强阶段的开场", phase: "reinforce", taskId: "task-reinforce", messageId: "reinforce" }] };
-      else if (body.type === "submit_answer") current = { ...current, agentStage: "wrapup",
+      else if (classroomAnswer) current = { ...current, agentStage: "wrapup",
         messages: [...current.messages, { role: "student", text: body.payload.text }, { role: "assistant", text: "本次学习已结束，仍有需要巩固的步骤。" }] };
       else if (body.type === "next_point" && continuous) current = { ...current, agentStage: "wrapup",
         canGoNextPoint: false, canGoPreviousPoint: true, canSkipLastPoint: false, currentTaskPublic: null,
@@ -70,7 +71,7 @@ async function setup(page, pendingAnswer = false, delayAcknowledgement = false, 
       else if (body.type === "continue_after_class") current = { ...current, phase: "done", postclassStage: current.afterClassComplete ? "completed" : "remediation",
         currentTaskPublic: { taskId: "task-2" },
         postclassMessages: [{ role: "assistant", text: "接着原题，先标出出错一步的栈顶。", phase: "postclass-remediation" }] };
-      else if (body.type === "postclass_answer") {
+      else if (body.type === "postclass_answer" || (continuous && current.phase === "done" && body.type === "submit_answer")) {
         if (delayAcknowledgement) {
           current = { ...current, pendingSubmission: { ...body, status: "processing" } };
           const accepted = structuredClone(current);

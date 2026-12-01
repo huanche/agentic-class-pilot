@@ -27,23 +27,27 @@ def generate(point, complete):
     if not source["requirements"]:
         raise ValueError("没有待考察的要求")
     from backend.infrastructure.model import json_object
-    eligible = {r["id"] for r in source["requirements"]}
     error = ""
     for _ in range(2):
         raw = complete(QUESTION_PROMPT, json.dumps(source, ensure_ascii=False) + error)
         try:
-            group = validate_group(json_object(raw), point)
-            if any(not set(q["target_ids"]) <= eligible for q in group["questions"]):
-                raise ValueError("题目引用了已确认的要求")
-            for question in group["questions"]:
-                order = list(range(len(question["options"])))
-                random.shuffle(order)
-                question["answer"] = order.index(question["answer"])
-                question["options"] = [question["options"][i] for i in order]
-            return group
+            return prepare_group(json_object(raw), point)
         except ValueError as failure:
             error = "\n上次结构校验未通过，请重新生成完整题组：" + str(failure)
     raise ValueError(error)
+
+
+def prepare_group(payload, point):
+    group = validate_group(payload, point)
+    eligible = {r["id"] for r in point["requirements"] if r["status"] != "demonstrated"}
+    if any(not set(q["target_ids"]) <= eligible for q in group["questions"]):
+        raise ValueError("题目引用了已确认的要求")
+    for question in group["questions"]:
+        order = list(range(len(question["options"])))
+        random.shuffle(order)
+        question["answer"] = order.index(question["answer"])
+        question["options"] = [question["options"][i] for i in order]
+    return group
 
 
 def validate_group(payload, point):

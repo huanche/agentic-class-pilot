@@ -278,7 +278,8 @@ def transition(before, candidate, *, command_id=None):
             if next_task_id == task_id:
                 if message["messageId"] not in task["promptMessageIds"]:
                     task["promptMessageIds"].append(message["messageId"])
-                if task["questionMessageId"] is None and task_id not in {t["taskId"] for t in before["learningRecords"]["tasks"]}:
+                if task["questionMessageId"] is None and (
+                        continuous or task_id not in {t["taskId"] for t in before["learningRecords"]["tasks"]}):
                     task["questionMessageId"] = message["messageId"]
                     if not dynamic:
                         task["question"] = message["text"]
