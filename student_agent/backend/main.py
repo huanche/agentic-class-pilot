@@ -5,6 +5,7 @@ import os
 import re
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
@@ -60,7 +61,7 @@ async def platform_session_boundary(request: Request, call_next):
                 raise SessionError(404, "学习记录不存在", code="LEARNING_RECORD_NOT_FOUND")
             await run_in_threadpool(check_scope, sid, actor)
         if remainder == "browser-restore" or re.search(
-                r"/(discussion|message|end|reset|postclass/start|postclass/message)$", remainder):
+                r"/(discussion|message|end|postclass/start|postclass/message)$", remainder):
             raise SessionError(410, "课堂已更新，请刷新页面", code="LEGACY_ENDPOINT_DISABLED")
         response = await call_next(request)
         response.headers["Cache-Control"] = "no-store"
@@ -115,12 +116,24 @@ class ResumeRequest(StartRequest):
     lesson_id: str = Field(min_length=1, max_length=200)
 
 
-class CommandRequest(StartRequest):
+class CommandIdentity(StartRequest):
     commandId: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
     expectedStateVersion: int = Field(ge=0, strict=True)
     contentGeneration: int = Field(ge=0, strict=True)
-    type: str = Field(min_length=1, max_length=40)
+
+
+class CommandRequest(CommandIdentity):
+    type: Literal[
+        "start_discussion", "submit_answer", "postclass_answer", "continue_after_class",
+        "next_point", "previous_point", "finish", "request_help", "ask_question",
+        "pause", "resume_activity",
+    ]
     payload: dict = Field(default_factory=dict)
+
+
+class LegacyResetCommand(CommandIdentity):
+    type: Literal["reset_lesson"]
+    payload: dict = Field(default_factory=dict, max_length=0)
 
 
 @app.post("/api/session/start")
@@ -194,8 +207,14 @@ def begin(sid: str, lesson_id: str, background_tasks: BackgroundTasks) -> dict:
 
 
 @app.post("/api/session/{sid}/commands")
-def execute_command(sid: str, body: CommandRequest):
+def execute_command(sid: str, body: CommandRequest | LegacyResetCommand):
+    if isinstance(body, LegacyResetCommand):
+        return reset_command_response(sid, body)
     result = command_runtime.execute(sid, body.model_dump(exclude={"launch_token", "course_id"}), body.launch_token)
+    return command_response(result)
+
+
+def command_response(result):
     status = 503 if result["status"] == "failed" else 202 if result["status"] in {"pending", "processing"} else 200
     return JSONResponse(status_code=status, content=result)
 
@@ -237,8 +256,17 @@ def end(sid: str, background_tasks: BackgroundTasks) -> dict:
 
 
 @app.post("/api/session/{sid}/reset")
-def reset_lesson(sid: str, body: ResetLessonRequest, background_tasks: BackgroundTasks) -> dict:
+def reset_lesson(sid: str, body: CommandIdentity | ResetLessonRequest, background_tasks: BackgroundTasks):
+    if isinstance(body, CommandIdentity):
+        return reset_command_response(sid, body)
+    if current_identity.get():
+        raise SessionError(422, "重置请求缺少命令编号或版本", code="INVALID_PAYLOAD")
     return learning_session.reset_lesson(sid, body.launch_token, background_tasks)
+
+
+def reset_command_response(sid: str, body: CommandIdentity):
+    identity = body.model_dump(include={"commandId", "expectedStateVersion", "contentGeneration"})
+    return command_response(command_runtime.execute_reset(sid, identity, body.launch_token))
 
 
 @app.get("/api/session/{sid}/feedback")

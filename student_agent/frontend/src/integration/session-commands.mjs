@@ -45,19 +45,50 @@ export function createLearningClient({ request, storage = () => globalThis.local
     }
     return view;
   }
-  async function submit(sid, command, options = {}) {
+  function commandStatus(sid, commandId, options) {
+    return request(`/session/${sid}/commands/${commandId}/status`, "POST", {}, options);
+  }
+  async function submit(sid, command, options = {}, requestedType = command.type) {
     const key = `${sid}:${command.commandId}`;
     if (inFlight.has(key)) return inFlight.get(key);
-    const running = perform(sid, command, options);
+    const running = perform(sid, command, options, requestedType);
     inFlight.set(key, running);
     try { return await running; } finally { if (inFlight.get(key) === running) inFlight.delete(key); }
   }
-  async function perform(sid, command, options) {
+  async function perform(sid, command, options, requestedType) {
     const check = () => options.signal?.throwIfAborted();
     check();
     let receipt;
+    const accepted = views.get(sid)?.pendingSubmission?.commandId === command.commandId;
+    if (requestedType === "postclass_answer" && command.type === "submit_answer" && !accepted) {
+      // A lost response can leave a completed command in browser storage.
+      try {
+        receipt = await commandStatus(sid, command.commandId, options);
+      } catch (error) {
+        if (error.status !== 404 || error.code !== "COMMAND_NOT_FOUND"
+            || read(sid)?.commandId !== command.commandId) throw error;
+        check();
+        // Keep the original version check if another device accepted the old command meanwhile.
+        const replacement = { ...command, commandId: createId(), type: requestedType };
+        save(sid, replacement);
+        return submit(sid, replacement, options);
+      }
+      check();
+    }
     try {
-      receipt = await request(`/session/${sid}/commands`, "POST", { ...command }, options);
+      if (command.type === "reset_lesson") {
+        const { commandId, expectedStateVersion, contentGeneration } = command;
+        try {
+          receipt = await request(`/session/${sid}/reset`, "POST",
+            { commandId, expectedStateVersion, contentGeneration }, options);
+        } catch (error) {
+          if (error.status !== 410 || error.code !== "LEGACY_ENDPOINT_DISABLED") throw error;
+          check();
+          receipt = await request(`/session/${sid}/commands`, "POST", { ...command }, options);
+        }
+      } else if (!receipt || receipt.status === "failed") {
+        receipt = await request(`/session/${sid}/commands`, "POST", { ...command }, options);
+      }
     } catch (error) {
       if (!error.commandResult) {
         if (["VERSION_CONFLICT", "CONTENT_CHANGED", "TASK_CHANGED", "COMMAND_CANCELLED", "SESSION_RESET"].includes(error.code)) {
@@ -75,7 +106,7 @@ export function createLearningClient({ request, storage = () => globalThis.local
       if (receipt.sessionView) observe(receipt.sessionView);
       await wait(500, options.signal);
       check();
-      receipt = await request(`/session/${sid}/commands/${command.commandId}/status`, "POST", {}, options);
+      receipt = await commandStatus(sid, command.commandId, options);
     }
     check();
     const view = observe(receipt.sessionView);
@@ -93,16 +124,19 @@ export function createLearningClient({ request, storage = () => globalThis.local
   }
   const kinds = { discussion: "start_discussion", message: "submit_answer", end: "finish",
     "postclass/start": "continue_after_class", "postclass/message": "postclass_answer", reset: "reset_lesson" };
-  function makeCommand(sid, kind, payload) {
+  function makeCommand(sid, type, payload) {
     const view = views.get(sid);
     if (Object.hasOwn(payload, "text") && view.currentTaskPublic?.taskId) payload.taskId = view.currentTaskPublic.taskId;
     const existing = read(sid);
+    const sameType = existing?.type === type
+      || (view.phase === "done" && type === "postclass_answer" && existing?.type === "submit_answer");
+    const { taskId, ...payloadWithoutTask } = payload;
     const samePayload = JSON.stringify(existing?.payload) === JSON.stringify(payload)
-      || (["submit_answer", "postclass_answer"].includes(kind) && Object.hasOwn(payload, "text")
-          && existing?.payload?.text === payload.text && !existing.payload.taskId);
-    const command = existing?.type === kind && samePayload ? existing
+      || (["submit_answer", "postclass_answer"].includes(type) && taskId
+          && JSON.stringify(existing?.payload) === JSON.stringify(payloadWithoutTask));
+    const command = sameType && samePayload ? existing
       : { commandId: createId(), expectedStateVersion: view.stateVersion,
-          contentGeneration: view.contentGeneration || 0, type: kind, payload };
+          contentGeneration: view.contentGeneration || 0, type, payload };
     save(sid, command);
     return command;
   }
@@ -114,7 +148,7 @@ export function createLearningClient({ request, storage = () => globalThis.local
     async dispatch(sid, type, payload = {}, options = {}) {
       const view = views.get(sid);
       if (!userId || !Number.isSafeInteger(view?.stateVersion)) throw new Error("此操作需要正式学习会话");
-      return submit(sid, makeCommand(sid, type, { ...payload }), options);
+      return submit(sid, makeCommand(sid, type, { ...payload }), options, type);
     },
     async request(path, method = "GET", body, options = {}) {
       const match = path.match(/^\/session\/([^/]+)(?:\/(.*))?$/);
@@ -123,7 +157,7 @@ export function createLearningClient({ request, storage = () => globalThis.local
       const view = views.get(sid);
       if (kind && userId && Number.isSafeInteger(view?.stateVersion)) {
         const payload = kind === "submit_answer" || kind === "postclass_answer" ? { text: body.text } : {};
-        return submit(sid, makeCommand(sid, kind, payload), options);
+        return submit(sid, makeCommand(sid, kind, payload), options, kind);
       }
       const incoming = await request(path, method, body, options);
       options.signal?.throwIfAborted();
@@ -137,8 +171,7 @@ export function createLearningClient({ request, storage = () => globalThis.local
       if (saved && !submission && userId) {
         // An acknowledgement may have been lost even though the server already finished.
         try {
-          const receipt = await request(`/session/${loaded.sessionId}/commands/${saved.commandId}/status`,
-            "POST", {}, options);
+          const receipt = await commandStatus(loaded.sessionId, saved.commandId, options);
           options.signal?.throwIfAborted();
           if (["completed", "cancelled"].includes(receipt.status)
               && read(loaded.sessionId)?.commandId === saved.commandId) save(loaded.sessionId, null);

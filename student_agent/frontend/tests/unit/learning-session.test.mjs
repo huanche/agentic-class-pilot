@@ -254,13 +254,15 @@ test("content replacement exits replay and shows the new authoritative video", a
 
 test("reset removes this lesson locator and returns the server catalog without deleting another lesson", async t => {
   const f = fixture(t, { state: { phase: "done", allowedCommands: ["reset_lesson"] }, handler: ({ path }) => {
-    if (path === "/session/s/commands") return { commandId: "cmd-1", status: "completed", sessionView: {
+    if (path === "/session/s/reset") return { commandId: "cmd-1", status: "completed", sessionView: {
       sessionId: "fresh", phase: "idle", courses, messages: [], stateVersion: 0, browserCourseKey: "u:c" } };
   } }); await f.start();
   f.stored.set("student_browser_locator:u:c:L1", "old");
   f.stored.set("student_browser_session:u:c:L1", "s");
   f.stored.set("student_browser_locator:u:c:L2", "another");
   await f.controller.dispatch({ type: "reset_lesson" });
+  const reset = f.calls.find(call => call.path === "/session/s/reset");
+  assert.deepEqual(Object.keys(reset.body).sort(), ["commandId", "contentGeneration", "expectedStateVersion"]);
   assert.equal(f.controller.getView().screen, "lessons");
   assert.equal(f.controller.getView().sessionId, "fresh");
   assert.equal(f.stored.has("student_browser_locator:u:c:L1"), false);

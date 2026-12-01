@@ -67,6 +67,11 @@ def post(active, body):
     return active[0].post("/api/session/session/commands", json={**body, "launch_token": "ticket"})
 
 
+def post_reset(active, command):
+    body = {key: command[key] for key in ("commandId", "expectedStateVersion", "contentGeneration")}
+    return active[0].post("/api/session/session/reset", json={**body, "launch_token": "ticket"})
+
+
 def stored():
     return persistence.restore("session")
 
@@ -291,10 +296,10 @@ def test_reset_is_idempotent_scoped_and_old_browser_or_worker_cannot_resurrect(a
         other.pop(key, None)
     persistence.save(other, 0)
     body = command(stored(), "reset_lesson")
-    first = post(active, body)
+    first = post_reset(active, body)
     assert first.status_code == 200, first.text
     assert first.json()["sessionView"]["phase"] == "idle"
-    assert post(active, body).json() == first.json()
+    assert post_reset(active, body).json() == first.json()
     assert stored() is None
     assert persistence.restore("other") is not None
     with pytest.raises(persistence.RecordConflict):
@@ -457,7 +462,7 @@ def test_reset_keeps_another_students_same_lesson_and_erases_answer_bodies(activ
     for key in ("learningRecords", "recordsStored", "currentTaskId"):
         other.pop(key, None)
     persistence.save(other, 0)
-    assert post(active, command(stored(), "reset_lesson")).status_code == 200
+    assert post_reset(active, command(stored(), "reset_lesson")).status_code == 200
     assert persistence.restore("another-session") is not None
     with pg() as connection:
         for table in ("student_messages", "learning_events", "knowledge_mastery"):
@@ -486,7 +491,7 @@ def test_student_progress_ignores_revoked_rows_and_new_idle_session(active, pg, 
     database.upsert_session("idle-session", "student", "course", "pub", 1)
     assert progress()["sessionCount"] == 1
     assert post(active, command(active[1], "finish")).status_code == 200
-    assert post(active, command(stored(), "reset_lesson")).status_code == 200
+    assert post_reset(active, command(stored(), "reset_lesson")).status_code == 200
     after = progress()
     assert after["learnedLessons"] == after["endedSessions"] == after["sessionCount"] == 0
 

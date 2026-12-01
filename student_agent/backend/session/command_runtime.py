@@ -52,8 +52,13 @@ def validate(base, kind, payload):
     if kind == "start_discussion":
         valid = phase == "discussion" or (phase == "video" and base.get("dialogue")
                                           and base.get("preparation") in {"ready", "partial"})
-    elif kind == "submit_answer":
-        valid = phase == "discussion" and (teaching.describe(base.get("dialogue"))["agentStage"] != "wrapup"
+    elif kind in {"submit_answer", "postclass_answer"}:
+        if phase == "done":
+            valid = (kind == "postclass_answer" or teaching.is_continuous(base)) and (
+                base.get("postclassStage") in {"remediation", "open"})
+        else:
+            valid = kind == "submit_answer" and phase == "discussion" and (
+                teaching.describe(base.get("dialogue"))["agentStage"] != "wrapup"
                 or teaching.is_continuous(base)
                 or (teaching.is_typed(base) and bool(base["dialogue"].get("review_point_id"))))
     elif kind in {"next_point", "previous_point"}:
@@ -64,10 +69,6 @@ def validate(base, kind, payload):
         valid = phase in ({"discussion", "done"} if kind == "finish" else {"done"})
         if kind == "finish" and phase == "video" and teaching.is_continuous(base):
             valid = base.get("preparation") in {"ready", "partial"}
-    elif kind == "postclass_answer":
-        valid = phase == "done" and base.get("postclassStage") in {"remediation", "open"}
-    elif kind == "reset_lesson":
-        valid = phase == "done"
     else:
         valid = False
     if not valid:
@@ -111,8 +112,9 @@ def _changes(base, kind, payload):
         if extra is not None:
             return extra
     prepared = {}
-    if not base.get("contentRef") and kind in {"start_discussion", "submit_answer"} and (
-            (base.get("dialogue") or {}).get("curriculum_version") != CURRICULUM_VERSION):
+    if (base["phase"] != "done" and not base.get("contentRef")
+            and kind in {"start_discussion", "submit_answer"}
+            and (base.get("dialogue") or {}).get("curriculum_version") != CURRICULUM_VERSION):
         context = base["context"]
         result = published_knowledge.read(str(context["courseId"]), str(base["lessonId"]), base["videoRevision"])
         if not result or result["status"] != "ready":
@@ -122,10 +124,9 @@ def _changes(base, kind, payload):
         base = dict(base, **prepared)
     if kind == "start_discussion":
         changed = teaching.start_discussion(base)
-    elif kind == "submit_answer":
-        changed = teaching.classroom_turn(base, payload["text"])
-    elif kind == "postclass_answer":
-        changed = teaching.postclass_turn(base, payload["text"])
+    elif kind in {"submit_answer", "postclass_answer"}:
+        turn = teaching.postclass_turn if base["phase"] == "done" else teaching.classroom_turn
+        changed = turn(base, payload["text"])
     elif kind == "finish":
         changed = teaching.finish(base)
     elif kind == "continue_after_class":
@@ -133,6 +134,22 @@ def _changes(base, kind, payload):
     else:
         raise SessionError(409, "无效的教学命令", code="INVALID_ACTION")
     return dict(prepared, **changed)
+
+
+def _complete_reset(sid, command_id, claimed):
+    base = claimed["base"]
+    fresh = {"id": secrets.token_urlsafe(24), "context": base["context"], "courses": base["courses"],
+             "phase": "idle", "lessonId": None, "messages": [], "dialogue": None}
+    commands.complete_reset(sid, command_id, claimed["token"], fresh)
+
+
+def _complete_learning(sid, command_id, claimed):
+    base = dict(claimed["base"], _studentMessageId=claimed["studentMessageId"])
+    changed = _changes(base, claimed["type"], claimed["payload"])
+    commands.complete(sid, command_id, claimed["token"], changed)
+
+
+_completion_handlers = {"reset_lesson": _complete_reset}
 
 
 def process(sid, command_id):
@@ -152,15 +169,8 @@ def process(sid, command_id):
     thread = Thread(target=heartbeat, name="student-command-lease", daemon=True)
     thread.start()
     try:
-        if claimed["type"] == "reset_lesson":
-            base = claimed["base"]
-            fresh = {"id": secrets.token_urlsafe(24), "context": base["context"], "courses": base["courses"],
-                     "phase": "idle", "lessonId": None, "messages": [], "dialogue": None}
-            commands.complete_reset(sid, command_id, token, fresh)
-        else:
-            base = dict(claimed["base"], _studentMessageId=claimed["studentMessageId"])
-            changed = _changes(base, claimed["type"], claimed["payload"])
-            commands.complete(sid, command_id, token, changed)
+        complete = _completion_handlers.get(claimed["type"], _complete_learning)
+        complete(sid, command_id, claimed)
     except Exception as error:
         code = getattr(error, "code", None) or ("MODEL_UNAVAILABLE" if isinstance(error, SessionError)
                                                else "STORAGE_UNAVAILABLE")
@@ -201,10 +211,24 @@ def result(sid, command_id, launch_token=""):
             "sessionView": learning_session.state(snapshot), "failure": receipt["failure"]}
 
 
+def _validate_reset(base, _kind, _payload):
+    if base.get("phase") != "done":
+        raise SessionError(409, "请先结束本节课", code="INVALID_ACTION")
+
+
+def execute_reset(sid, identity, launch_token):
+    command = dict(identity, type="reset_lesson", payload={})
+    return _execute(sid, command, launch_token, _validate_reset)
+
+
 def execute(sid, command, launch_token):
+    return _execute(sid, command, launch_token, validate)
+
+
+def _execute(sid, command, launch_token, validator):
     try:
         context = authorize(sid, launch_token)
-        receipt = commands.accept(sid, command, context, validate)
+        receipt = commands.accept(sid, command, context, validator)
         if receipt["status"] in {"pending", "processing"}:
             process(sid, command["commandId"])
         return result(sid, command["commandId"], launch_token)

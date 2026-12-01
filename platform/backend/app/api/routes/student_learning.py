@@ -82,9 +82,22 @@ async def forward(request: Request, user: BrowserStudent, sid: str | None = None
             return result(status, scope, request_id)
         course_id = str(scope.get("courseId") or "")
     await run_in_threadpool(gateway.course_access, user, course_id)
+    path = request.url.path
+    reset_path = f"/api/session/{sid}/reset"
+    commands_path = f"/api/session/{sid}/commands"
+    if path == commands_path and body.get("type") == "reset_lesson":
+        if body.get("payload", {}) != {}:
+            raise reject(422, "INVALID_PAYLOAD", "重置课堂不接收操作参数")
+        body = {key: value for key, value in body.items() if key not in {"type", "payload"}}
+        path = reset_path
     status, data = await gateway.student_request(request.method,
-        request.url.path, user, course_id, body if request.method == "POST" else None,
-        command=request.url.path.endswith("/commands"), request_id=request_id)
+        path, user, course_id, body if request.method == "POST" else None,
+        command=path.endswith(("/commands", "/reset")), request_id=request_id)
+    detail = data.get("detail")
+    code = detail.get("code") if isinstance(detail, dict) else data.get("code")
+    if path == reset_path and status == 410 and code == "LEGACY_ENDPOINT_DISABLED":
+        status, data = await gateway.student_request("POST", commands_path, user, course_id,
+            dict(body, type="reset_lesson", payload={}), command=True, request_id=request_id)
     return result(status, data, request_id)
 
 
@@ -102,6 +115,7 @@ async def retired_restore(_user: Identity):
 @router.get("/{sid}", name="read")
 @router.get("/{sid}/feedback", name="feedback")
 @router.post("/{sid}/commands", name="execute_command")
+@router.post("/{sid}/reset", name="reset_lesson")
 @router.post("/{sid}/learning-records", name="learning_records")
 @router.post("/{sid}/playback", name="playback")
 @router.post("/{sid}/prepare", name="retry_preparation")
@@ -125,7 +139,6 @@ async def command_status(sid: str, command_id: str, request: Request, user: Iden
 @router.post("/{sid}/discussion", include_in_schema=False)
 @router.post("/{sid}/message", include_in_schema=False)
 @router.post("/{sid}/end", include_in_schema=False)
-@router.post("/{sid}/reset", include_in_schema=False)
 @router.post("/{sid}/postclass/start", include_in_schema=False)
 @router.post("/{sid}/postclass/message", include_in_schema=False)
 async def retired_command(sid: str, _user: Identity):

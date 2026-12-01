@@ -23,6 +23,31 @@ const done = { status: "completed", commandId: "command-1", sessionView: view };
 async function load(client) { return client.request("/session/resume", "POST", { course_id: "course" }); }
 async function send(client, text = "original answer") { return client.request("/session/s/message", "POST", { text }); }
 
+test("reset falls back to an older platform with the same command identity", async () => {
+  const { client, calls } = fixture({ request: async path => {
+    if (path.endsWith("/reset")) {
+      throw Object.assign(new Error("old platform"), { status: 410, code: "LEGACY_ENDPOINT_DISABLED" });
+    }
+    return done;
+  } });
+  await load(client);
+  assert.deepEqual(await client.dispatch("s", "reset_lesson"), view);
+  assert.equal(calls[1].path, "/session/s/reset");
+  assert.equal(calls[2].path, "/session/s/commands");
+  assert.deepEqual(calls[2].body, { ...calls[1].body, type: "reset_lesson", payload: {} });
+});
+
+test("reset does not retry through commands when the session itself was reset", async () => {
+  const { client, calls } = fixture({ request: async (_path, method) => {
+    if (method === "GET") return view;
+    throw Object.assign(new Error("session reset"), { status: 410, code: "SESSION_RESET" });
+  } });
+  await load(client);
+  await assert.rejects(client.dispatch("s", "reset_lesson"), { code: "SESSION_RESET" });
+  assert.deepEqual(calls.slice(1).map(({ method, path }) => [method, path]),
+    [["POST", "/session/s/reset"], ["GET", "/session/s"]]);
+});
+
 test("network failure keeps the same command id, version and original answer on retry", async () => {
   let attempts = 0;
   const { client, calls } = fixture({ request: async () => {
@@ -149,6 +174,78 @@ test("new answers bind the task in the authoritative view", async () => {
   assert.equal(calls[1].body.payload.taskId, "first-task");
   await send(client, "next answer");
   assert.equal(calls[2].body.payload.taskId, "next-task");
+});
+
+test("postclass chat and card submissions work against a rolled-back student service", async () => {
+  const postclass = { phase: "done", continuousDialogue: true, postclassStage: "remediation",
+    currentTaskPublic: { taskId: "task" } };
+  const { client, calls } = fixture({ initial: postclass,
+    request: async (_path, _method, body) => {
+      if (body.type !== "postclass_answer") {
+        throw Object.assign(new Error("invalid phase"), { status: 409, code: "INVALID_ACTION" });
+      }
+      return { ...done, commandId: body.commandId, sessionView: { ...view, ...postclass } };
+    } });
+  await load(client);
+  await client.request("/session/s/postclass/message", "POST", { text: "这里需要补充一步。" });
+  await client.dispatch("s", "postclass_answer", { text: "提交题卡作答", cardId: "card", answers: { q1: 0 } });
+  assert.deepEqual(calls.slice(1).map(({ path, body }) => [path, body.type, body.payload]), [
+    ["/session/s/commands", "postclass_answer", { text: "这里需要补充一步。", taskId: "task" }],
+    ["/session/s/commands", "postclass_answer", { text: "提交题卡作答", cardId: "card", answers: { q1: 0 }, taskId: "task" }],
+  ]);
+});
+
+for (const type of ["postclass_answer", "submit_answer"]) {
+  test(`retrying an accepted postclass answer preserves its original ${type} command`, async () => {
+    const original = { commandId: "earlier-answer", expectedStateVersion: 5, contentGeneration: 2,
+      type, payload: { text: "original answer", taskId: "task" } };
+    const stored = new Map([["student_pending_command:u:s", JSON.stringify(original)]]);
+    const { client, calls } = fixture({ initial: { phase: "done", stateVersion: 6,
+        currentTaskPublic: { taskId: "task" }, pendingSubmission: { ...original, status: "failed" } },
+      request: async () => ({ ...done, commandId: original.commandId }) }, stored);
+    await load(client);
+    await client.request("/session/s/postclass/message", "POST", { text: "original answer" });
+    assert.deepEqual(calls.at(-1).body, original);
+  });
+}
+
+test("rollback replaces a cached postclass answer only after the service confirms it was never accepted", async () => {
+  const original = { commandId: "cached-answer", expectedStateVersion: 5, contentGeneration: 2,
+    type: "submit_answer", payload: { text: "original answer", taskId: "task" } };
+  const stored = new Map([["student_pending_command:u:s", JSON.stringify(original)]]);
+  const postclass = { phase: "done", continuousDialogue: true, currentTaskPublic: { taskId: "task" } };
+  const { client, calls } = fixture({ initial: postclass,
+    request: async (path, _method, body) => {
+      if (path.endsWith("/status")) {
+        throw Object.assign(new Error("no receipt"), { status: 404, code: "COMMAND_NOT_FOUND" });
+      }
+      if (body.type !== "postclass_answer") {
+        throw Object.assign(new Error("invalid phase"), { status: 409, code: "INVALID_ACTION" });
+      }
+      return done;
+    } }, stored);
+  await load(client);
+  await client.request("/session/s/postclass/message", "POST", { text: "original answer" });
+  assert.ok(calls.slice(1, -1).some(call => call.path === "/session/s/commands/cached-answer/status"));
+  assert.deepEqual(calls.filter(call => call.path === "/session/s/commands").map(call => call.body),
+    [{ ...original, commandId: "command-1", type: "postclass_answer" }]);
+});
+
+test("retry looks up an uncertain old command and returns its completed receipt without posting again", async () => {
+  const original = { commandId: "lost-ack", expectedStateVersion: 5, contentGeneration: 2,
+    type: "submit_answer", payload: { text: "original answer", taskId: "task" } };
+  const stored = new Map([["student_pending_command:u:s", JSON.stringify(original)]]);
+  let lookups = 0;
+  const { client, calls } = fixture({ initial: { phase: "done", currentTaskPublic: { taskId: "task" } },
+    request: async path => {
+      assert.equal(path, "/session/s/commands/lost-ack/status");
+      if (++lookups === 1) throw new TypeError("network unavailable");
+      return { ...done, commandId: original.commandId };
+    } }, stored);
+  await load(client);
+  assert.deepEqual(await client.request("/session/s/postclass/message", "POST", { text: "original answer" }), view);
+  assert.equal(calls.filter(call => call.path.endsWith("/status")).length, 2);
+  assert.equal(stored.has("student_pending_command:u:s"), false);
 });
 
 test("a P2 pending answer keeps its original payload hash after P3 adds task metadata", async () => {
