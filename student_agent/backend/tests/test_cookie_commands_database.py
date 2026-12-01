@@ -42,19 +42,26 @@ def test_restart_and_foreign_account_cannot_override_database(protected):
     assert denied.status_code == 404
 
 
-def test_reset_receipt_survives_tombstone_and_lost_response(protected):
+@pytest.mark.parametrize("entry", ["commands", "reset"])
+def test_reset_receipt_survives_tombstone_and_lost_response(protected, entry):
     client, active = protected
     saved = persistence.restore("session")
     saved["phase"] = "done"
     persistence.save(saved, len(saved["messages"]))
     body = command(saved, kind="reset_lesson")
-    first = client.post("/api/session/session/commands", json=body)
+    rejected = client.post("/api/session/session/commands", json=dict(body, payload={"unexpected": True}))
+    assert rejected.status_code == 422, rejected.text
+    assert persistence.restore("session")["stateVersion"] == body["expectedStateVersion"]
+    reset = {key: body[key] for key in ("commandId", "expectedStateVersion", "contentGeneration")}
+    requests = {"commands": body, "reset": reset}
+    first = client.post(f"/api/session/session/{entry}", json=requests[entry])
     assert first.status_code == 200, first.text
     service.sessions.clear()
     receipt = client.post(f"/api/session/session/commands/{body['commandId']}/status", json={})
     assert receipt.status_code == 200, receipt.text
     assert receipt.json()["sessionView"]["sessionId"] == first.json()["sessionView"]["sessionId"]
-    assert client.post("/api/session/session/commands", json=body).status_code == 200
+    for route, request in requests.items():
+        assert client.post(f"/api/session/session/{route}", json=request).json() == first.json()
 
 
 def test_ready_after_video_poll_binds_content_in_command_without_version_conflict(protected, monkeypatch):

@@ -28,6 +28,7 @@ node_modules/
 
 # next.js
 /.next/
+/.next-dialogue-live/
 /out/
 
 # production

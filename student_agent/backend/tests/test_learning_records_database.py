@@ -10,7 +10,7 @@ from backend.infrastructure import persistence
 from backend.session import command_runtime
 from backend.session import service as learning_session
 from backend.infrastructure import platform_access
-from test_reliable_commands import active, command, post, stored
+from test_reliable_commands import active, command, post, post_reset, stored
 
 
 def event_counts(pg):
@@ -95,7 +95,7 @@ def test_reset_erases_trace_records_and_keeps_shared_course_content(active, pg):
     assert post(active, command(stored(), "finish")).status_code == 200
     with pg() as connection:
         versions = connection.execute("SELECT count(*) FROM student.lesson_content_versions").fetchone()[0]
-    assert post(active, command(stored(), "reset_lesson")).status_code == 200
+    assert post_reset(active, command(stored(), "reset_lesson")).status_code == 200
     with pg() as connection:
         assert connection.execute("SELECT count(*) FROM student.learning_events WHERE session_key='session'").fetchone() == (0,)
         assert connection.execute("SELECT content_id FROM student.student_sessions WHERE session_key='session'").fetchone() == (None,)

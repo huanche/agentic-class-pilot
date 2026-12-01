@@ -186,9 +186,9 @@ def is_continuous(session):
     return is_typed(session) and typed_state.continuous(session.get("dialogue"))
 
 
-def _continuous_run(session, event, **kwargs):
+def _continuous_run(session, **kwargs):
     try:
-        return continuous_dialogue.run(session, event, **kwargs)
+        return continuous_dialogue.run(session, **kwargs)
     except SessionError:
         raise
     except Exception as error:
@@ -198,7 +198,7 @@ def _continuous_run(session, event, **kwargs):
 
 def card_turn(session, group_id, answers):
     if is_continuous(session):
-        return _continuous_run(session, "card", group_id=group_id, answers=answers)
+        return _continuous_run(session, card_id=group_id, answers=answers)
     return card_teaching.submit(session, group_id, answers)
 
 
@@ -219,7 +219,7 @@ def navigate_point_turn(session, direction="next"):
     if not is_typed(session):
         raise SessionError(409, "当前学习流程不支持切换知识点")
     if is_continuous(session):
-        return _continuous_run(session, "navigate", direction=direction)
+        return _continuous_run(session, direction=direction)
     after_class = session["phase"] == "done"
     try:
         dialogue = (typed_state.skip_to_next(session["dialogue"], after_class=after_class)
@@ -333,7 +333,7 @@ def start_discussion(session):
     if session["phase"] == "discussion":
         return {}
     if is_continuous(session):
-        return _continuous_run(session, "opening")
+        return _continuous_run(session)
     if is_typed(session):
         return _typed_open(session)
     if is_dynamic(session):
@@ -344,7 +344,7 @@ def start_discussion(session):
 
 def classroom_turn(session, text):
     if is_continuous(session) and session["phase"] == "discussion":
-        return _continuous_run(session, "chat", text=text)
+        return _continuous_run(session, text=text)
     if is_typed(session):
         return _typed_turn(session, text)
     return (_dynamic_call(dynamic_teaching.turn, session, text) if is_dynamic(session)
@@ -378,7 +378,7 @@ def start_postclass(session):
     if is_continuous(session) and session["phase"] == "done":
         if session.get("postclassStage") in {"remediation", "open"}:
             return {}
-        return _continuous_run(session, "resume")
+        return _continuous_run(session)
     if is_typed(session):
         if session["phase"] != "done":
             raise SessionError(409, "请先结束本节课")
@@ -393,7 +393,7 @@ def start_postclass(session):
 
 def postclass_turn(session, text):
     if is_continuous(session) and session["phase"] == "done" and session.get("postclassStage") in {"remediation", "open"}:
-        return _continuous_run(session, "chat", text=text)
+        return _continuous_run(session, text=text)
     if is_typed(session):
         return _typed_turn(session, text, after_class=True)
     return (_dynamic_call(dynamic_teaching.turn, session, text) if is_dynamic(session)
@@ -414,7 +414,7 @@ def validate_dynamic_command(session, kind, payload):
             valid = valid and session["phase"] == "done"
     elif kind in {"pause", "resume_activity"}:
         valid = bool(active and stage["teachingStage"] not in {"summary", "completed"})
-    elif kind in {"finish", "continue_after_class", "reset_lesson"}:
+    elif kind in {"finish", "continue_after_class"}:
         valid = session["phase"] in ({"video", "discussion", "done"} if kind == "finish" else {"done"})
     else:
         valid = False

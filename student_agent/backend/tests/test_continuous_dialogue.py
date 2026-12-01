@@ -24,18 +24,45 @@ def provider(monkeypatch):
 
     def send(self, request, **kwargs):
         body = json.loads(request.content)
-        inputs.append(json.loads(body["messages"][-1]["content"]))
+        inputs.append(body)
         payload = packets.pop(0)
+        if callable(payload):
+            payload = payload(body)
+        message = {"role": "assistant", "content": payload if isinstance(payload, str)
+                   else json.dumps(payload, ensure_ascii=False)}
+        if isinstance(payload, dict) and "tool_calls" in payload:
+            message = {"role": "assistant", "content": None, **payload}
         return httpx.Response(200, request=request, json={"id": "offline", "object": "chat.completion",
-            "created": 0, "model": "offline", "choices": [{"index": 0, "finish_reason": "stop",
-            "message": {"role": "assistant", "content": json.dumps(payload, ensure_ascii=False)}}]})
+            "created": 0, "model": "offline", "choices": [{"index": 0, "message": message,
+            "finish_reason": "tool_calls" if "tool_calls" in message else "stop"}]})
 
     monkeypatch.setattr(DefaultHttpxClient, "send", send)
     return packets, inputs
 
 
-def lesson():
-    dialogue = service.new_dialogue(POINTS)
+def tools_packet(*calls):
+    return {"tool_calls": [{"id": uuid4().hex, "type": "function",
+        "function": {"name": name, "arguments": json.dumps(arguments, ensure_ascii=False)}}
+        for name, arguments in calls]}
+
+
+def tutor_input(request):
+    return json.loads(request["messages"][1]["content"])
+
+
+def evidence_packet(*items, message_id=None):
+    def respond(request):
+        source = message_id or tutor_input(request)["student_message_id"]
+        return tools_packet(("record_evidence", {"confirmations": [
+            {"point_id": point_id, "requirement_id": requirement_id,
+             "sources": [{"message_id": source, "quote": quote}]}
+            for point_id, requirement_id, quote in items
+        ]}))
+    return respond
+
+
+def lesson(points=POINTS):
+    dialogue = service.new_dialogue(points)
     dialogue["dialogue_version"] = 1
     return records.normalize({"id": uuid4().hex, "lessonId": "lesson", "phase": "video",
                               "dialogue": dialogue, "messages": [], "courses": []})
@@ -47,30 +74,60 @@ def apply(session, command, *args):
 
 def test_cross_point_confirmation_precedes_natural_transition(provider):
     packets, inputs = provider
-    packets.append({"reply": "用自己的话说说栈的取出顺序。"})
+    packets.append("栈的元素按什么顺序取出？")
     session = apply(lesson(), service.start_discussion)
     answer = "栈后进先出，队列先进先出。栈为什么适合撤销？"
-    # First student message, after the opening.
+    student_id = uuid4().hex
+    session["_studentMessageId"] = student_id
+    original_task = session["currentTaskId"]
     packets.extend([
-        {"reply": "因为撤销要先处理最后一次操作，正好符合栈的顺序。",
-         "confirmations": [{"point_id": "A", "requirement_id": "understandingPoints:1",
-                            "sources": [{"message": 2, "quote": "栈后进先出"}]},
-                           {"point_id": "B", "requirement_id": "understandingPoints:1",
-                            "sources": [{"message": 2, "quote": "队列先进先出"}]}]},
-        {"reply": "你已经说清了队列的顺序。现在想想从哪一端删除？"},
+        tools_packet(("record_evidence", {"confirmations": [
+            {"point_id": point_id, "requirement_id": "understandingPoints:1",
+             "sources": [{"message_id": student_id, "quote": quote}]}
+            for point_id, quote in [("A", "栈后进先出"), ("B", "队列先进先出")]]})),
+        "撤销先处理最后一次操作，正好符合栈的顺序。你已经说清了队列的顺序，现在想想从哪一端删除？",
     ])
     session = apply(session, service.classroom_turn, answer)
-    student, response, transition = session["messages"][-3:]
+    assert len(session["messages"]) == 3
+    student, response = session["messages"][-2:]
     assert student["text"] == answer
-    assert response["text"].startswith("因为撤销")
-    assert transition["text"].startswith("你已经说清")
+    context = tutor_input(inputs[-1])
+    assert context["student_message"] == answer
+    assert context["student_message_id"] == student["messageId"]
+    assert all(message["message_id"] != student["messageId"] for message in context["history"])
+    assert student["taskId"] == original_task
+    assert response["taskId"] == session["currentTaskId"] != original_task
+    assert response["text"].startswith("撤销先处理")
+    assert "从哪一端删除" in response["text"]
     assert service.describe_session(session)["learningProgress"]["currentPoint"] == "队列"
     a, b = session["dialogue"]["points"]
     assert a["status"] == "mastered"
     assert [item["status"] for item in b["requirements"]] == ["demonstrated", "unconfirmed"]
     for point in (a, b):
         assert point["requirements"][0]["evidenceRefs"][0]["messageId"] == student["messageId"]
-    assert inputs[-1]["focus"]["id"] == "B"
+    assert json.loads(inputs[-1]["messages"][-1]["content"])["focus"]["id"] == "B"
+
+
+def test_button_navigation_keeps_history_and_links_the_first_reply_at_the_new_point(provider):
+    packets, inputs = provider
+    packets.append("栈的元素按什么顺序取出？")
+    session = apply(lesson(), service.start_discussion)
+    opening = session["messages"][0]
+    packets.append("现在来看队列。先到的人会从哪一端离开？")
+    session = apply(session, service.navigate_point_turn, "next")
+    assert session["messages"][:-1] == [opening]
+    reply = session["messages"][-1]
+    assert reply["role"] == "assistant"
+    assert reply["text"] == "现在来看队列。先到的人会从哪一端离开？"
+    assert len(inputs) == 2 and tutor_input(inputs[-1])["focus"]["id"] == "B"
+    assert "move_focus" not in {item["function"]["name"] for item in inputs[-1]["tools"]}
+    assert service.describe_session(session)["learningProgress"]["currentPoint"] == "队列"
+
+    packets.append("队列按到达顺序处理。最早进来的人应该在哪里等待？")
+    session = apply(session, service.classroom_turn, "队列是按什么顺序取的？")
+    task = records.public_view(session)["currentTaskPublic"]
+    assert task["topicId"] == "B"
+    assert task["questionMessageId"] == reply["messageId"]
 
 @pytest.fixture
 def command_session(pg, monkeypatch):
@@ -123,47 +180,47 @@ def test_stalled_student_can_skip_then_resume_specific_issue_without_changing_cl
     c = {"id": "C", "title": "双端队列", "type": "concept",
          "details": {"explanation": "可以在两端操作。", "understandingPoints": ["可在两端插入"]}}
     read, send = command_session([*POINTS, c])
-    packets.append({"reply": "栈的元素按什么顺序弹出？"})
+    packets.append("栈的元素按什么顺序弹出？")
     send("start_discussion")
     answer = "栈后进先出，队列先进先出。栈为什么适合撤销？"
     packets.extend([
-        {"reply": "撤销先处理最近的一次操作，和栈的取出顺序一致。",
-         "confirmations": [{"point_id": point_id, "requirement_id": "understandingPoints:1",
-                            "sources": [{"message": 2, "quote": quote}]}
-                           for point_id, quote in [("A", "栈后进先出"), ("B", "队列先进先出")]]},
-        {"reply": "已知道队列的顺序。现在看删除位置，从哪一端出队？"},
+        evidence_packet(("A", "understandingPoints:1", "栈后进先出"),
+                        ("B", "understandingPoints:1", "队列先进先出")),
+        "撤销先处理最近的一次操作，和栈的取出顺序一致。已知道队列的顺序，现在从哪一端出队？",
     ])
     view = send("submit_answer", answer)
-    student, response, transition = view["messages"][-3:]
-    assert response["taskId"] == student["taskId"]
-    assert transition["taskId"] == view["currentTaskPublic"]["taskId"]
-    for idx in range(6):
-        packets.append({"reply": "要用排队例子换个方法继续，还是点右箭头先学下一点？也可以先结束。",
-                        "open_issue": "把收到服务的人与队首删除对应起来"})
+    student, response = view["messages"][-2:]
+    assert response["taskId"] != student["taskId"]
+    assert response["taskId"] == view["currentTaskPublic"]["taskId"]
+    for index in range(6):
+        packets.append("要用排队例子换个方法继续，还是点右箭头先学下一点？也可以先结束。")
         view = send("submit_answer", "我还是分不清从哪一头删。")
+        assert tutor_input(inputs[-1])["review_recent_dialogue"] is (index >= 3)
         assert view["currentTaskPublic"]["topicId"] == "B"
         assert view["canGoNextPoint"]
-        assert inputs[-1]["review_recent_dialogue"] == (idx >= 3)
-    packets.append({"reply": "先看双端队列可以在哪些位置插入。"})
-    assert send("next_point")["currentTaskPublic"]["topicId"] == "C"
+    model_requests = len(inputs)
+    packets.append("我们来看看双端队列可以在哪些位置插入。")
+    switched = send("next_point")
+    assert switched["currentTaskPublic"]["topicId"] == "C"
+    assert switched["messages"][-1]["text"] == "我们来看看双端队列可以在哪些位置插入。"
+    assert len(inputs) == model_requests + 1
     ended = send("finish")
     snapshot = ended["classroomFeedback"]
     assert snapshot["counts"]["mastered"] == 1
     assert snapshot["points"][1]["skipped"] is True
     assert snapshot["points"][1]["requirements"][0]["evidenceRefs"][0]["messageId"] == student["messageId"]
     assert read()["classroomFeedback"] == snapshot
-    packets.append({"reply": "刚才卡在队首删除。想象第一个排队的人办完离开，他原来站在哪里？"})
+    packets.append("刚才卡在队首删除。想象第一个排队的人办完离开，他原来站在哪里？")
     resumed = send("continue_after_class")
     assert resumed["currentTaskPublic"]["topicId"] == "B"
-    assert inputs[-1]["focus"]["open_issue"]["text"] == "把收到服务的人与队首删除对应起来"
-    assert any(message["text"] == "我还是分不清从哪一头删。" for message in inputs[-1]["history"])
+    context = tutor_input(inputs[-1])
+    assert "open_issue" not in context["focus"]
+    assert any(m["point_id"] == "B" and m["text"] == "我还是分不清从哪一头删。" for m in context["history"])
     packets.extend([
-        {"reply": "对，先出队的人离开队首。", "confirmations": [{"point_id": "B",
-         "requirement_id": "understandingPoints:2", "sources": [{"message": len(resumed["messages"]) + 1,
-                                                                   "quote": "从队首删除"}]}]},
-        {"reply": "继续看双端队列，它在哪些位置可以插入？"},
+        evidence_packet(("B", "understandingPoints:2", "从队首删除")),
+        "对，先出队的人离开队首。继续看双端队列，它在哪些位置可以插入？",
     ])
-    updated = send("postclass_answer", "从队首删除。")
+    updated = send("submit_answer", "从队首删除。")
     assert updated["feedback"]["counts"]["mastered"] == 2
     assert updated["classroomFeedback"] == snapshot
     assert updated["currentTaskPublic"]["topicId"] == "C"
@@ -172,26 +229,29 @@ def test_stalled_student_can_skip_then_resume_specific_issue_without_changing_cl
 def test_all_mastered_still_allows_questions_and_review(provider, command_session):
     packets, _ = provider
     _, send = command_session(POINTS[:1])
-    packets.append({"reply": "栈的元素按什么顺序弹出？"})
+    packets.append("栈的元素按什么顺序弹出？")
     send("start_discussion")
     packets.extend([
-        {"reply": "顺序说对了。", "confirmations": [{"point_id": "A", "requirement_id": "understandingPoints:1",
-                                                     "sources": [{"message": 2, "quote": "后进先出"}]}]},
-        {"reply": "这个要求已经达成，你还可以提问或回看。"},
+        evidence_packet(("A", "understandingPoints:1", "后进先出")),
+        "顺序说对了。这个要求已经达成，你还可以提问或回看。",
     ])
     complete = send("submit_answer", "后进先出。")
     assert complete["afterClassComplete"] and complete["canGoPreviousPoint"]
-    packets.append({"reply": "撤销栈就是一个应用。"})
+    packets.append("撤销栈就是一个应用。")
     assert send("submit_answer", "有什么应用？")["messages"][-1]["text"] == "撤销栈就是一个应用。"
-    packets.append({"reply": "我们回看栈。"})
-    send("previous_point")
-    packets.append({"reply": "这次顺序说反了，栈是后进先出。"})
+    packets.append("我们再看看栈的取出顺序。")
+    assert send("previous_point")["messages"][-1]["text"] == "我们再看看栈的取出顺序。"
+    packets.append("这次顺序说反了，栈是后进先出。")
     assert send("submit_answer", "先进先出。")["afterClassComplete"]
     assert send("finish")["classroomFeedback"]["endedEarly"] is False
-    packets.append({"reply": "你已经完成本课要求。还想聊聊栈的哪些用法？"})
+    packets.append("你已经完成本课要求。还想聊聊栈的哪些用法？")
     assert send("continue_after_class")["postclassStage"] == "open"
-    packets.append({"reply": "函数调用栈也遵循后进先出。"})
+    packets.append("函数调用栈也遵循后进先出。")
     assert send("postclass_answer", "函数调用也用栈吗？")["postclassStage"] == "open"
+    packets.append("递归调用也是一层层返回的。")
+    open_chat = send("submit_answer", "递归调用也是吗？")
+    assert open_chat["postclassStage"] == "open"
+    assert open_chat["messages"][-1]["text"] == "递归调用也是一层层返回的。"
 
 def test_early_exit_before_conversation_starts_at_first_unlearned_point(provider, command_session):
     packets, inputs = provider
@@ -199,71 +259,256 @@ def test_early_exit_before_conversation_starts_at_first_unlearned_point(provider
     ended = send("finish")
     assert ended["classroomFeedback"]["counts"]["not_assessed"] == 2
     assert ended["messages"] == []
-    packets.append({"reply": "我们从栈开始，想象一摞盘子。"})
+    packets.append("我们从栈开始，想象一摞盘子。")
     resumed = send("continue_after_class")
     assert resumed["currentTaskPublic"]["topicId"] == "A"
-    assert inputs[-1]["history"] == []
+    assert tutor_input(inputs[-1])["history"] == []
 
 
 def test_agent_can_choose_card_and_card_result_is_traceable(provider, command_session):
-    packets, _ = provider
+    packets, inputs = provider
     point = {"id": "memory", "title": "Push", "type": "memory",
              "details": {"statement": "Push 是插入操作。", "requiredElements": ["Push 是插入操作。"]}}
     _, send = command_session([point])
     packets.extend([
-        {"reply": "试试这张题卡。", "show_card": True},
-        {"questions": [{"prompt": "Push 的作用？", "options": ["插入", "删除"], "answer": 0,
-                        "explanation": "Push 将元素放入栈中。", "target_ids": ["requiredElements:1"]}]},
+        tools_packet(("show_question_card", {"questions": [
+            {"prompt": "Push 的作用？", "options": ["插入", "删除"], "answer": 0,
+             "explanation": "Push 将元素放入栈中。", "target_ids": ["requiredElements:1"]},
+            {"prompt": "把新元素压入栈顶用哪个操作？", "options": ["Push", "Pop"], "answer": 0,
+             "explanation": "Push 将新元素放在栈顶。", "target_ids": ["requiredElements:1"]},
+        ]})),
+        "试试这张题卡，可以分两次提交。",
     ])
     opened = send("start_discussion")
     card = opened["questionGroups"][0]
     assert opened["messages"][-1]["cardId"] == card["id"]
     choice = card["questions"][0]["options"].index("插入")
-    packets.extend([{"reply": "答对了，Push 将元素放入栈中。",
-                     "card_confirmations": ["requiredElements:1"]}, {"reply": "本课的要求已达成。"}])
-    updated = send("submit_answer", "提交题卡作答", cardId=card["id"], answers={"q1": choice})
+    packets.append("第一题答对了，再试试第二题。")
+    partial = send("submit_answer", "提交题卡作答", cardId=card["id"], answers={"q1": choice})
+    assert not partial["afterClassComplete"]
+    assert partial["messages"][-1]["cardId"] == card["id"]
+    context = tutor_input(inputs[-1])
+    assert context["card_result"]["submitted"]["q1"]["correct"]
+    assert "q2" not in context["card_result"]["submitted"]
+    assert "answer" not in partial["questionGroups"][0]["questions"][1]
+
+    closed = send("finish")["classroomFeedback"]
+    packets.extend([tools_packet(("show_question_card", {})), "继续上次的第二题。"])
+    resumed = send("continue_after_class")
+    assert resumed["messages"][-1]["cardId"] == card["id"]
+    assert set(resumed["questionGroups"][0]["results"]) == {"q1"}
+
+    packets.extend([tools_packet(("confirm_card_evidence", {"requirement_ids": ["requiredElements:1"]})),
+                    "两题都正确，你已经掌握了 Push 的作用。"])
+    choice = card["questions"][1]["options"].index("Push")
+    updated = send("submit_answer", "提交题卡作答", cardId=card["id"], answers={"q2": choice})
+    assert updated["afterClassComplete"]
     assert all(message["role"] == "assistant" for message in updated["messages"])
-    finished = send("finish")
-    assert finished["classroomFeedback"]["points"][0]["requirements"][0]["evidenceRefs"] == [
-        {"cardId": card["id"], "questionId": "q1"}]
+    assert updated["classroomFeedback"] == closed
+    assert updated["feedback"]["points"][0]["requirements"][0]["evidenceRefs"] == [
+        {"cardId": card["id"], "questionId": "q1"}, {"cardId": card["id"], "questionId": "q2"}]
+
+def test_card_answer_after_agent_gives_a_hint_does_not_confirm_mastery(provider):
+    packets, inputs = provider
+    point = {"id": "memory", "title": "Push", "type": "memory",
+             "details": {"statement": "Push 是插入操作。", "requiredElements": ["Push 是插入操作。"]}}
+    packets.extend([tools_packet(("show_question_card", {"questions": [
+        {"prompt": "Push 的作用？", "options": ["插入", "删除"], "answer": 0,
+         "explanation": "Push 将元素放入栈中。", "target_ids": ["requiredElements:1"]},
+    ]})), "做一下这道题。"])
+    session = apply(lesson([point]), service.start_discussion)
+    card = service.describe_session(session)["questionGroups"][0]
+
+    packets.extend([tools_packet(("mark_card_assisted", {})), "想想把元素压入栈顶是增加还是删除。"])
+    session = apply(session, service.classroom_turn, "给我个提示。")
+    packets.append("这次选对了，再试着自己解释这个操作。")
+    session = apply(session, service.card_turn, card["id"], {"q1": card["questions"][0]["options"].index("插入")})
+
+    result = tutor_input(inputs[-1])["card_result"]
+    assert result["assisted"] and result["submitted"]["q1"]["correct"]
+    assert not service.describe_session(session)["afterClassComplete"]
+
+
+@pytest.mark.parametrize("choice_text", ["插入", "删除"])
+def test_card_grade_does_not_confirm_compound_requirement_and_remains_available(provider, choice_text):
+    packets, inputs = provider
+    point = {"id": "memory", "title": "Push", "type": "memory", "details": {
+        "statement": "Push 从栈顶插入。", "requiredElements": ["说明 Push 是插入操作，位置在栈顶。"]}}
+    packets.extend([tools_packet(("show_question_card", {"questions": [
+        {"prompt": "Push 的作用？", "options": ["插入", "删除"], "answer": 0,
+         "explanation": "Push 是插入操作。", "target_ids": ["requiredElements:1"]},
+    ]})), "做一下这道题。"])
+    session = apply(lesson([point]), service.start_discussion)
+    card = service.describe_session(session)["questionGroups"][0]
+    choice = card["questions"][0]["options"].index(choice_text)
+    packets.append("Push 会插入元素。它从哪里插入？")
+    session = apply(session, service.card_turn, card["id"], {"q1": choice})
+    requirement = session["dialogue"]["points"][0]["requirements"][0]
+    assert requirement["status"] != "demonstrated"
+    context = tutor_input(inputs[-1])
+    assert context["card_result"]["submitted"]["q1"]["correct"] is (choice_text == "插入")
+    assert context["card_result"]["eligible_requirements"] == (
+        {"requiredElements:1": ["q1"]} if choice_text == "插入" else {})
+
+    packets.append(f"你刚才选的是{choice_text}。Push 会插入元素。")
+    apply(session, service.classroom_turn, "我刚才选了什么？")
+    context = tutor_input(inputs[-1])
+    assert context["card_result"] is None
+    previous = context["recent_completed_card"]
+    assert previous["id"] == card["id"] and previous["results"]["q1"]["choice"] == choice
+    assert previous["results"]["q1"]["choice_text"] == choice_text
+    assert previous["results"]["q1"]["explanation"] == "Push 是插入操作。"
+
+
+def test_resume_prefers_saved_issue_to_acknowledgement_at_another_point(provider):
+    packets, inputs = provider
+    packets.append("栈的元素按什么顺序弹出？")
+    session = apply(lesson(), service.start_discussion)
+    session["dialogue"]["points"][0]["open_issue"] = {
+        "text": "学生分不清栈顶和栈底", "sequence": 1, "encountered": True}
+    packets.append("我们来看看队列。")
+    session = apply(session, service.navigate_point_turn, "next")
+    packets.append("先想想排在最前面的人。")
+    session = apply(session, service.classroom_turn, "好的。")
+    session = apply(session, service.finish)
+    packets.append("想象一摞盘子，最上面的一只就是栈顶。")
+    session = apply(session, service.start_postclass)
+    context = tutor_input(inputs[-1])
+    assert context["focus"]["id"] == "A"
+    assert context["history"][0]["text"] == "栈的元素按什么顺序弹出？"
+    assert context["resume_issue"] == "学生分不清栈顶和栈底"
+
+
+@pytest.mark.parametrize("next_topic", ["B", None])
+def test_resolving_a_mastered_topics_question_continues_in_the_same_turn(provider, next_topic):
+    packets, inputs = provider
+    packets.append("栈的元素按什么顺序弹出？")
+    session = apply(lesson(POINTS if next_topic else POINTS[:1]), service.start_discussion)
+    question = "撤销多个操作时，怎么确定撤销到哪一步？"
+    packets.extend([
+        evidence_packet(("A", "understandingPoints:1", "后进先出")),
+        tools_packet(("update_open_question", {"point_id": "A", "quote": question})),
+        "取出顺序对了。要回答你问的撤销范围，还需要先区分单次和批量撤销。",
+    ])
+    session = apply(session, service.classroom_turn, f"后进先出。{question}")
+    assert session["dialogue"]["points"][0]["status"] == "mastered"
+    if next_topic:
+        packets.append("先想想排队时谁先离开。")
+        session = apply(session, service.classroom_turn, "好的。")
+    session = apply(session, service.finish)
+
+    answer = "单次撤销弹出一个操作，批量撤销则按选定的检查点停止。"
+    ending = "再看队列，可以从哪一端删除元素？" if next_topic else "本课要求已掌握。"
+    packets.extend([tools_packet(("update_open_question", {"point_id": "A", "quote": None})), answer + ending])
+    session = apply(session, service.start_postclass)
+    assert tutor_input(inputs[-1])["focus"]["id"] == "A"
+    assert tutor_input(inputs[-1])["resume_issue"] == question
+    tool_result = json.loads(inputs[-1]["messages"][-1]["content"])
+    assert (tool_result["focus"] or {}).get("id") == next_topic
+    assert session["messages"][-1]["text"] == answer + ending
+    assert session["messages"][-1]["pointId"] == next_topic
+    assert session["postclassStage"] == ("remediation" if next_topic else "open")
+
+
+@pytest.mark.parametrize("newer_chat", [False, True])
+def test_resume_uses_newest_student_work_across_chat_and_partial_cards(provider, newer_chat):
+    packets, inputs = provider
+    memory = {"id": "B", "title": "入栈", "type": "memory",
+              "details": {"statement": "新元素放在栈顶。", "requiredElements": ["在栈顶插入。"]}}
+    packets.extend(["栈的元素按什么顺序弹出？", "先想想盘子的摆放。"])
+    session = apply(lesson([POINTS[0], memory]), service.start_discussion)
+    session = apply(session, service.classroom_turn, "好的。")
+    packets.extend([tools_packet(("show_question_card", {"questions": [
+        {"prompt": "从哪端压入？", "options": ["栈顶", "栈底"], "answer": 0,
+         "explanation": "压入发生在栈顶。", "target_ids": ["requiredElements:1"]},
+        {"prompt": "Push 会增加还是减少元素？", "options": ["增加", "减少"], "answer": 0,
+         "explanation": "入栈会增加元素。", "target_ids": ["requiredElements:1"]},
+    ]})), "请提交题卡。"])
+    session = apply(session, service.navigate_point_turn, "next")
+    card = service.describe_session(session)["questionGroups"][-1]
+    packets.append("第一题选错了，第二题还没有提交。")
+    session = apply(session, service.card_turn, card["id"], {"q1": card["questions"][0]["options"].index("栈底")})
+    if newer_chat:
+        packets.extend(["再看看栈的顺序。", "可以用盘子来想。", "这是刚才那张题卡。"])
+        session = apply(session, service.navigate_point_turn, "previous")
+        session = apply(session, service.classroom_turn, "我知道最后放在上面，但不明白为什么要先从上面取。")
+        session = apply(session, service.navigate_point_turn, "next")
+    session = apply(session, service.finish)
+    packets.append("我们从刚才做到的地方接着来。")
+    apply(session, service.start_postclass)
+    context = tutor_input(inputs[-1])
+    assert context["focus"]["id"] == ("A" if newer_chat else "B")
+    if not newer_chat:
+        assert context["card"]["id"] == card["id"]
+        assert not context["card"]["results"]["q1"]["correct"]
+        assert "q2" not in context["card"]["results"]
+
+
+def test_question_card_review_prefers_completed_card_for_current_point(provider):
+    packets, inputs = provider
+    points = [{"id": point_id, "title": title, "type": "memory",
+               "details": {"statement": title, "requiredElements": [title]}}
+              for point_id, title in [("A", "栈顶操作"), ("B", "队首操作")]]
+    session = lesson(points)
+    cards = []
+    for point_id, correct, other in [("A", "栈顶", "栈底"), ("B", "队首", "队尾")]:
+        packets.extend([tools_packet(("show_question_card", {"questions": [
+            {"prompt": f"{point_id} 在哪里操作？", "options": [correct, other], "answer": 0,
+             "explanation": f"正确位置是{correct}。", "target_ids": ["requiredElements:1"]},
+        ]})), "请提交题卡。"])
+        session = (apply(session, service.start_discussion) if point_id == "A"
+                   else apply(session, service.navigate_point_turn, "next"))
+        card = service.describe_session(session)["questionGroups"][-1]
+        cards.append(card)
+        packets.append("看看题卡解析。")
+        session = apply(session, service.card_turn, card["id"], {"q1": card["questions"][0]["options"].index(other)})
+
+    packets.extend(["回到栈顶操作。", "你当时选了栈底。"])
+    session = apply(session, service.navigate_point_turn, "previous")
+    apply(session, service.classroom_turn, "我当时选了什么？")
+    for request in inputs[-2:]:
+        recent = tutor_input(request)["recent_completed_card"]
+        assert recent["id"] == cards[0]["id"]
+        assert recent["results"]["q1"]["explanation"] == "正确位置是栈顶。"
+
 
 def test_assistant_text_cannot_become_evidence_and_original_student_message_is_retained(provider):
     packets, inputs = provider
-    packets.append({"reply": "举个例子，栈后进先出。请讲讲你的理解。"})
+    packets.append("举个例子，栈后进先出。请讲讲你的理解。")
     session = apply(lesson(), service.start_discussion)
-    packets.append({"reply": "你说了正确的顺序，我再解释一下。"})
+    assistant_id = session["messages"][-1]["messageId"]
+    packets.append("你说了正确的顺序，我再解释一下。")
     session = apply(session, service.classroom_turn, "最后放进去的先拿出来。")
     original = session["messages"][-2]
     packets.extend([
-        {"reply": "已掌握。", "confirmations": [{"point_id": "A", "requirement_id": "understandingPoints:1",
-                                                 "sources": [{"message": 1, "quote": "栈后进先出"}]}]},
-        {"reply": "你前面已经正确说出了取出顺序。", "confirmations": [
-            {"point_id": "A", "requirement_id": "understandingPoints:1",
-             "sources": [{"message": 2, "quote": "最后放进去的先拿出来"}]}]},
-        {"reply": "接下来看看队列的顺序。"},
+        evidence_packet(("A", "understandingPoints:1", "栈后进先出"), message_id=assistant_id),
+        evidence_packet(("A", "understandingPoints:1", "最后放进去的先拿出来"), message_id=original["messageId"]),
+        tools_packet(("move_focus", {"point_id": "B"})),
+        "你前面已经正确说出了取出顺序。接下来看看队列的顺序。",
     ])
     session = apply(session, service.classroom_turn, "听懂了。")
     requirement = session["dialogue"]["points"][0]["requirements"][0]
     assert requirement["studentText"] == original["text"]
     assert requirement["evidenceRefs"][0]["messageId"] == original["messageId"]
-    assert "repair" in inputs[-2]
+    assert any(m["role"] == "tool" and "证据必须逐字引用已有学生消息" in m["content"]
+               for m in inputs[-1]["messages"])
     assert session["learningRecords"]["observations"][-1]["assessmentResult"] == "unknown"
 
-def test_failed_transition_does_not_publish_partial_reply_or_mastery(provider):
+def test_failed_reply_does_not_publish_partial_reply_or_mastery(provider):
     from backend.contracts import SessionError
 
     packets, _ = provider
-    packets.append({"reply": "栈的元素按什么顺序弹出？"})
+    packets.append("栈的元素按什么顺序弹出？")
     session = apply(lesson(), service.start_discussion)
     original = json.loads(json.dumps(session))
-    assessment = {"reply": "正确。", "confirmations": [{"point_id": "A", "requirement_id": "understandingPoints:1",
-                                                        "sources": [{"message": 2, "quote": "后进先出"}]}]}
-    packets.extend([assessment, {}, {}])
+    assessment = evidence_packet(("A", "understandingPoints:1", "后进先出"))
+    advance = tools_packet(("move_focus", {"point_id": "B"}))
+    packets.extend([assessment, advance, ""])
     with pytest.raises(SessionError) as failure:
         service.classroom_turn(session, "后进先出。")
     assert failure.value.code == "MODEL_UNAVAILABLE"
     assert session == original
-    packets.extend([assessment, {"reply": "接下来看看队列的顺序。"}])
+    packets.extend([assessment, advance, "正确。接下来看看队列的顺序。"])
     updated = apply(session, service.classroom_turn, "后进先出。")
     assert updated["dialogue"]["points"][0]["status"] == "mastered"
     assert sum(message["role"] == "student" for message in updated["messages"]) == 1
