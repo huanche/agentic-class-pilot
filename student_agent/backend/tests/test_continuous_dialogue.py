@@ -267,7 +267,7 @@ def test_early_exit_before_conversation_starts_at_first_unlearned_point(provider
     assert tutor_input(inputs[-1])["history"] == []
 
 
-def test_agent_can_choose_card_and_card_result_is_traceable(provider, command_session):
+def test_card_results_reach_agent_and_chat_can_confirm_mastery(provider, command_session):
     packets, inputs = provider
     point = {"id": "memory", "title": "Push", "type": "memory",
              "details": {"statement": "Push 是插入操作。", "requiredElements": ["Push 是插入操作。"]}}
@@ -275,9 +275,9 @@ def test_agent_can_choose_card_and_card_result_is_traceable(provider, command_se
     packets.extend([
         tools_packet(("show_question_card", {"questions": [
             {"prompt": "Push 的作用？", "options": ["插入", "删除"], "answer": 0,
-             "explanation": "Push 将元素放入栈中。", "target_ids": ["requiredElements:1"]},
+             "explanation": "Push 将元素放入栈中。"},
             {"prompt": "把新元素压入栈顶用哪个操作？", "options": ["Push", "Pop"], "answer": 0,
-             "explanation": "Push 将新元素放在栈顶。", "target_ids": ["requiredElements:1"]},
+             "explanation": "Push 将新元素放在栈顶。"},
         ]})),
         "试试这张题卡，可以分两次提交。",
     ])
@@ -291,6 +291,7 @@ def test_agent_can_choose_card_and_card_result_is_traceable(provider, command_se
     assert partial["messages"][-1]["cardId"] == card["id"]
     context = tutor_input(inputs[-1])
     assert context["card_result"]["submitted"]["q1"]["correct"]
+    assert context["card"]["results"]["q1"]["choice_text"] == "插入"
     assert "q2" not in context["card_result"]["submitted"]
     assert "answer" not in partial["questionGroups"][0]["questions"][1]
 
@@ -300,57 +301,101 @@ def test_agent_can_choose_card_and_card_result_is_traceable(provider, command_se
     assert resumed["messages"][-1]["cardId"] == card["id"]
     assert set(resumed["questionGroups"][0]["results"]) == {"q1"}
 
-    packets.extend([tools_packet(("confirm_card_evidence", {"requirement_ids": ["requiredElements:1"]})),
-                    "两题都正确，你已经掌握了 Push 的作用。"])
+    packets.append("两题都正确。请用自己的话解释 Push。")
     choice = card["questions"][1]["options"].index("Push")
     updated = send("submit_answer", "提交题卡作答", cardId=card["id"], answers={"q2": choice})
-    assert updated["afterClassComplete"]
+    assert not updated["afterClassComplete"]
     assert all(message["role"] == "assistant" for message in updated["messages"])
     assert updated["classroomFeedback"] == closed
-    assert updated["feedback"]["points"][0]["requirements"][0]["evidenceRefs"] == [
-        {"cardId": card["id"], "questionId": "q1"}, {"cardId": card["id"], "questionId": "q2"}]
+    assert updated["feedback"]["points"][0]["requirements"][0]["status"] == "unconfirmed"
+    assert updated["currentTaskPublic"]["taskId"] == resumed["currentTaskPublic"]["taskId"]
+    assert "eligible_requirements" not in tutor_input(inputs[-1])["card_result"]
+    assert not {"record_evidence", "confirm_card_evidence"} & {item["function"]["name"] for item in inputs[-1]["tools"]}
 
-def test_card_answer_after_agent_gives_a_hint_does_not_confirm_mastery(provider):
+    packets.extend([evidence_packet(("memory", "requiredElements:1", "Push 是插入操作")),
+                    "对，Push 把新元素放进栈。"])
+    confirmed = send("postclass_answer", "Push 是插入操作，会把新元素放进栈。")
+    assert confirmed["afterClassComplete"]
+    assert confirmed["classroomFeedback"] == closed
+    assert confirmed["feedback"]["points"][0]["requirements"][0]["evidenceRefs"] == [
+        {"messageId": confirmed["messages"][-2]["messageId"], "quote": "Push 是插入操作"}]
+
+@pytest.mark.parametrize(("point", "question"), [
+    (POINTS[1], {
+        "prompt": "甲先到、乙后到。按队列规则，谁先离开？",
+        "options": ["甲先离开", "乙先离开"], "answer": 0,
+        "explanation": "先到的甲先离开，体现了先进先出。",
+    }),
+    ({
+        "id": "design", "title": "有上限的撤销记录", "type": "design",
+        "details": {"capability": "设计一个保留最近七步的撤销功能。",
+                    "constraints": ["最多保留七步。"], "successCriteria": ["撤销最近一次操作。"]},
+    }, {
+        "prompt": "第八次操作完成后，哪种保留方式符合上限？",
+        "options": ["只留最近七次", "保留全部八次"], "answer": 0,
+        "explanation": "只留最近七次能满足七步上限。",
+    }),
+], ids=["concept", "design"])
+def test_agent_can_use_cards_for_concept_and_design_points(provider, command_session, point, question):
+    packets, inputs = provider
+    _, send = command_session([point])
+    packets.extend([tools_packet(("show_question_card", {"questions": [question]})), "试试这道选择题。"])
+    opened = send("start_discussion")
+    card, = opened["questionGroups"]
+    assert opened["messages"][-1]["cardId"] == card["id"]
+    assert "answer" not in card["questions"][0]
+
+    packets.append("这题选对了。接下来用自己的话解释一下。")
+    choice = card["questions"][0]["options"].index(question["options"][0])
+    graded = send("submit_answer", cardId=card["id"], answers={"q1": choice})
+    assert graded["questionGroups"][0]["results"]["q1"]["correct"]
+    assert not graded["afterClassComplete"]
+    context = tutor_input(inputs[-1])
+    assert context["card"]["results"]["q1"]["choice_text"] == question["options"][0]
+    assert context["card_result"]["submitted"]["q1"]["correct"]
+
+
+def test_student_can_request_help_and_finish_the_same_card(provider):
     packets, inputs = provider
     point = {"id": "memory", "title": "Push", "type": "memory",
              "details": {"statement": "Push 是插入操作。", "requiredElements": ["Push 是插入操作。"]}}
     packets.extend([tools_packet(("show_question_card", {"questions": [
         {"prompt": "Push 的作用？", "options": ["插入", "删除"], "answer": 0,
-         "explanation": "Push 将元素放入栈中。", "target_ids": ["requiredElements:1"]},
+         "explanation": "Push 将元素放入栈中。"},
     ]})), "做一下这道题。"])
     session = apply(lesson([point]), service.start_discussion)
     card = service.describe_session(session)["questionGroups"][0]
 
-    packets.extend([tools_packet(("mark_card_assisted", {})), "想想把元素压入栈顶是增加还是删除。"])
+    packets.append("想想把元素压入栈顶是增加还是删除。")
     session = apply(session, service.classroom_turn, "给我个提示。")
     packets.append("这次选对了，再试着自己解释这个操作。")
     session = apply(session, service.card_turn, card["id"], {"q1": card["questions"][0]["options"].index("插入")})
 
     result = tutor_input(inputs[-1])["card_result"]
-    assert result["assisted"] and result["submitted"]["q1"]["correct"]
+    assert result["card_id"] == card["id"] and result["submitted"]["q1"]["correct"]
     assert not service.describe_session(session)["afterClassComplete"]
 
 
 @pytest.mark.parametrize("choice_text", ["插入", "删除"])
-def test_card_grade_does_not_confirm_compound_requirement_and_remains_available(provider, choice_text):
+def test_saved_card_grades_without_updating_mastery_and_remains_available(provider, choice_text):
     packets, inputs = provider
     point = {"id": "memory", "title": "Push", "type": "memory", "details": {
         "statement": "Push 从栈顶插入。", "requiredElements": ["说明 Push 是插入操作，位置在栈顶。"]}}
     packets.extend([tools_packet(("show_question_card", {"questions": [
         {"prompt": "Push 的作用？", "options": ["插入", "删除"], "answer": 0,
-         "explanation": "Push 是插入操作。", "target_ids": ["requiredElements:1"]},
+         "explanation": "Push 是插入操作。"},
     ]})), "做一下这道题。"])
     session = apply(lesson([point]), service.start_discussion)
+    session["dialogue"]["question_groups"][0]["questions"][0]["target_ids"] = ["requiredElements:1"]
     card = service.describe_session(session)["questionGroups"][0]
     choice = card["questions"][0]["options"].index(choice_text)
     packets.append("Push 会插入元素。它从哪里插入？")
     session = apply(session, service.card_turn, card["id"], {"q1": choice})
     requirement = session["dialogue"]["points"][0]["requirements"][0]
-    assert requirement["status"] != "demonstrated"
+    assert requirement["status"] == "unconfirmed"
     context = tutor_input(inputs[-1])
     assert context["card_result"]["submitted"]["q1"]["correct"] is (choice_text == "插入")
-    assert context["card_result"]["eligible_requirements"] == (
-        {"requiredElements:1": ["q1"]} if choice_text == "插入" else {})
+    assert "eligible_requirements" not in context["card_result"]
 
     packets.append(f"你刚才选的是{choice_text}。Push 会插入元素。")
     apply(session, service.classroom_turn, "我刚才选了什么？")
@@ -405,9 +450,9 @@ def test_resume_uses_newest_student_work_across_chat_and_partial_cards(provider,
     session = apply(session, service.classroom_turn, "好的。")
     packets.extend([tools_packet(("show_question_card", {"questions": [
         {"prompt": "从哪端压入？", "options": ["栈顶", "栈底"], "answer": 0,
-         "explanation": "压入发生在栈顶。", "target_ids": ["requiredElements:1"]},
+         "explanation": "压入发生在栈顶。"},
         {"prompt": "Push 会增加还是减少元素？", "options": ["增加", "减少"], "answer": 0,
-         "explanation": "入栈会增加元素。", "target_ids": ["requiredElements:1"]},
+         "explanation": "入栈会增加元素。"},
     ]})), "请提交题卡。"])
     session = apply(session, service.navigate_point_turn, "next")
     card = service.describe_session(session)["questionGroups"][-1]
@@ -441,7 +486,7 @@ def test_question_card_review_prefers_completed_card_for_current_point(provider)
     for point_id, correct, other in [("A", "栈顶", "栈底"), ("B", "队首", "队尾")]:
         packets.extend([tools_packet(("show_question_card", {"questions": [
             {"prompt": f"{point_id} 在哪里操作？", "options": [correct, other], "answer": 0,
-             "explanation": f"正确位置是{correct}。", "target_ids": ["requiredElements:1"]},
+             "explanation": f"正确位置是{correct}。"},
         ]})), "请提交题卡。"])
         session = (apply(session, service.start_discussion) if point_id == "A"
                    else apply(session, service.navigate_point_turn, "next"))

@@ -1,7 +1,6 @@
-"""Validation and deterministic scoring for memory question cards.
+"""Validation and deterministic scoring for question cards.
 
-The private answer keys remain server-side. A card is scoped to one point and
-each question identifies the requirements for which it may supply evidence.
+The private answer keys remain server-side. Each card is scoped to one point.
 """
 from copy import deepcopy
 import json
@@ -37,11 +36,12 @@ def generate(point, complete):
     raise ValueError(error)
 
 
-def prepare_group(payload, point):
-    group = validate_group(payload, point)
-    eligible = {r["id"] for r in point["requirements"] if r["status"] != "demonstrated"}
-    if any(not set(q["target_ids"]) <= eligible for q in group["questions"]):
-        raise ValueError("题目引用了已确认的要求")
+def prepare_group(payload, point, *, track_requirements=True):
+    group = validate_group(payload, point, track_requirements=track_requirements)
+    if track_requirements:
+        eligible = {r["id"] for r in point["requirements"] if r["status"] != "demonstrated"}
+        if any(not set(q["target_ids"]) <= eligible for q in group["questions"]):
+            raise ValueError("题目引用了已确认的要求")
     for question in group["questions"]:
         order = list(range(len(question["options"])))
         random.shuffle(order)
@@ -50,20 +50,19 @@ def prepare_group(payload, point):
     return group
 
 
-def validate_group(payload, point):
-    if point.get("type") != "memory" or not isinstance(payload, dict):
-        raise ValueError("题卡只能用于记忆类知识点")
+def validate_group(payload, point, *, track_requirements=True):
+    if not isinstance(payload, dict):
+        raise ValueError("题组格式不正确")
     questions = payload.get("questions")
     if not isinstance(questions, list) or not 1 <= len(questions) <= 4:
         raise ValueError("题组须包含一至四题")
-    allowed = {item["id"] for item in point["requirements"]}
+    allowed = {item["id"] for item in point["requirements"]} if track_requirements else set()
     validated = []
     for index, question in enumerate(questions, 1):
         if not isinstance(question, dict):
             raise ValueError("题目格式不正确")
         prompt, explanation = question.get("prompt"), question.get("explanation")
         options, answer = question.get("options"), question.get("answer")
-        targets = question.get("target_ids")
         if not isinstance(prompt, str) or not prompt.strip() or not isinstance(explanation, str) or not explanation.strip():
             raise ValueError("题目和解析不能为空")
         if (not isinstance(options, list) or not 2 <= len(options) <= 4 or
@@ -72,13 +71,17 @@ def validate_group(payload, point):
             raise ValueError("选项须为二至四个不同的非空文本")
         if not isinstance(answer, int) or isinstance(answer, bool) or not 0 <= answer < len(options):
             raise ValueError("正确选项索引无效")
-        if (not isinstance(targets, list) or not targets or
-                any(not isinstance(target, str) for target in targets) or
-                len(set(targets)) != len(targets) or not set(targets) <= allowed):
-            raise ValueError("题目必须关联当前知识点的有效要求")
-        validated.append({"id": f"q{index}", "prompt": prompt.strip(),
-                          "options": [v.strip() for v in options], "answer": answer,
-                          "explanation": explanation.strip(), "target_ids": list(targets)})
+        item = {"id": f"q{index}", "prompt": prompt.strip(),
+                "options": [v.strip() for v in options], "answer": answer,
+                "explanation": explanation.strip()}
+        if track_requirements:
+            targets = question.get("target_ids")
+            if (not isinstance(targets, list) or not targets or
+                    any(not isinstance(target, str) for target in targets) or
+                    len(set(targets)) != len(targets) or not set(targets) <= allowed):
+                raise ValueError("题目必须关联当前知识点的有效要求")
+            item["target_ids"] = list(targets)
+        validated.append(item)
     return {"id": uuid4().hex, "point_id": point["id"], "questions": validated, "results": {}}
 
 

@@ -1,6 +1,6 @@
 # 教学阶段与版本
 
-按 2026-12-02 本地源码整理。 [教学接口](../../backend/teaching/service.py) · [三类型状态](../../backend/teaching/typed_state.py) · [旧版推进](../../backend/teaching/progression.py)
+按 2026-12-03 本地源码整理。 [教学接口](../../backend/teaching/service.py) · [三类型状态](../../backend/teaching/typed_state.py) · [旧版推进](../../backend/teaching/progression.py)
 
 外层 `phase` 控制课堂生命周期：`idle → video → discussion → done`。视频回看和课后对话是结束后的交互，不能把前端视图名称直接等同于后端 phase。
 
@@ -17,7 +17,7 @@
 
 | 环节 | 行为与源码 |
 |---|---|
-| 记忆类题组卡 | 模型生成 1–4 道单选或判断题，程序校验关联要求、打乱选项并判分。可分次提交，未答部分可续做，聊天中的答案需回到卡片提交。在卡片旁请求讲解后，答对也不能单独证明独立掌握。 [出题提示词、校验和判分](../../backend/teaching/question_cards.py) · [题卡状态和答疑提示词](../../backend/teaching/card_teaching.py) |
+| 题组卡 | 连续教学的记忆、概念、设计知识点均可使用题卡。模型生成 1–4 道单选或判断题，程序校验题目格式、打乱选项并判分。可分次提交，未答部分可续做。模型收到学生选择和判分，用于讲解反馈。掌握进度通过对话中的学生作答确认。早期三类型会话沿用记忆类题卡和原有评估规则。 [连续教学题卡工具](../../backend/teaching/continuous_dialogue.py) · [校验和判分](../../backend/teaching/question_cards.py) |
 | 早期三类型的概念与设计策略 | 概念类根据实际回答和帮助记录选择提示或讲解。设计类围绕原始能力、约束和成功标准组织构造任务。讲解本身不计入学生证据。 [概念策略](../../backend/teaching/concept_guidance.py) · [三类型回复策略](../../backend/teaching/typed_teaching.py) |
 | 连续对话与课后续学 | 模型结合当前消息、近期历史和知识点状态讲解，按需用 `record_evidence` 提交学生原话作为掌握证据。课后根据学生最近的发言或未完成题卡的作答选择未掌握点，两者都没有时按课程顺序开始。全课达标后可继续答疑。 [连续教学](../../backend/teaching/continuous_dialogue.py) |
 | 早期三类型的对话评估和回复 | 使用 `submit_current_assessment` 评估学生原文，程序更新要求与教学计划，再生成面向学生的自然中文。首问跳过评估，题组卡使用独立出题、判分和答疑路径。 [评估与回复提示词、动态上下文](../../backend/teaching/typed_teaching.py) · [计划与推进](../../backend/teaching/typed_state.py) |

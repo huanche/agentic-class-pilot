@@ -38,7 +38,6 @@ class CardQuestion(BaseModel):
     options: list[str]
     answer: int = Field(strict=True)
     explanation: str
-    target_ids: list[str]
 
 
 def _json(value):
@@ -108,7 +107,7 @@ def _apply_point(point, updates, student_text, stage):
     updates = [update for update in updates if update["requirement_id"] not in already]
     evidence = "\n".join(dict.fromkeys(update["evidence"] for update in updates))
     outcome = requirements.apply(point, {"updates": updates, "evidence": evidence,
-        "answer_result": "misconception" if any(u["status"] == "needs_help" for u in updates) else "unclear",
+        "answer_result": "unclear",
         "next_step": point["next_step"]}, student_text)
     by_requirement = {update["requirement_id"]: update for update in updates}
     for item in point["requirements"]:
@@ -271,15 +270,10 @@ def run(session, *, text=None, card_id=None, answers=None, direction=None):
     applied = defaultdict(list)
     displayed_card = None
     card_result = None
-    card_candidates = {}
     student_text = text or ""
 
     if card_id is not None:
-        group, updates, student_text = card_teaching.grade_submission(dialogue, focus, card_id, answers)
-        attempted = focus
-        card_candidates = {update["requirement_id"]: update for update in updates if update["status"] == "demonstrated"}
-        corrections = [update for update in updates if update["status"] == "needs_help"]
-        applied[focus["id"]].extend(_apply_point(focus, corrections, student_text, stage))
+        group = card_teaching.grade_submission(dialogue, focus, card_id, answers)
         displayed_card = group
         group["last_submission_sequence"] = len(messages) + 1
         remaining = len(group["questions"]) - len(group["results"])
@@ -287,9 +281,7 @@ def run(session, *, text=None, card_id=None, answers=None, direction=None):
             group["completed_sequence"] = group["last_submission_sequence"]
             dialogue["last_completed_card_id"] = card_id
         card_result = {"card_id": card_id, "submitted": {key: group["results"][key] for key in answers},
-                       "assisted": bool(group.get("assisted")), "remaining": remaining,
-                       "eligible_requirements": {rid: [ref["questionId"] for ref in update["evidenceRefs"]]
-                                                 for rid, update in card_candidates.items()}}
+                       "remaining": remaining}
 
     def card_context(current_card=None):
         if current_card is None and focus:
@@ -339,17 +331,6 @@ def run(session, *, text=None, card_id=None, answers=None, direction=None):
         return apply_evidence(_evidence(points, visible, confirmations))
 
     @tool
-    def confirm_card_evidence(requirement_ids: list[str]) -> dict:
-        """确认本轮题卡提交能独立证明的完整掌握要求。
-
-        只选择 card_result.eligible_requirements 中的要求。关联题目答对只是候选依据。
-        对照要求原文与题目实际考查内容，只有每一部分都有证据时才确认。
-        """
-        if not set(requirement_ids) <= card_candidates.keys():
-            raise ValueError("只能确认本轮题卡判分提供的候选要求")
-        return apply_evidence({attempted["id"]: [card_candidates[rid] for rid in dict.fromkeys(requirement_ids)]})
-
-    @tool
     def move_focus(point_id: str | None, skip_quote: str = "") -> dict:
         """切换到本课知识点，并返回新知识点的历史和待做题卡。
 
@@ -370,35 +351,23 @@ def run(session, *, text=None, card_id=None, answers=None, direction=None):
 
     @tool
     def show_question_card(questions: list[CardQuestion] | None = None) -> dict:
-        """为 focus.type 为 memory 的知识点展示选择题。
+        """把当前知识点的单选或判断题发成可点击的题卡。学生在卡片上选择并提交后，系统会判分并显示解析。
 
-        card 中有未提交题目时，省略 questions 可继续展示原题卡。
-
-        出 1–4 道新题时关联待确认的要求，每题有唯一正确选项。
-        answer 是正确选项从 0 开始的位置。题干和解析通过选项内容来描述答案。
+        发新题时传入 questions（1–4 题）。每题填写 prompt（题干）、options（2–4 个不同选项）、
+        answer（正确选项的下标，从 0 开始）、explanation（判分解析）。
+        系统会打乱选项，题干和解析请引用选项文字。有未做完的题卡时，省略 questions，学生会看到原题卡。
         """
         nonlocal displayed_card
-        if not focus or focus["type"] != "memory" or dialogue.get("cards_version") != 1:
-            raise ValueError("当前知识点不支持题卡")
+        if not focus or dialogue.get("cards_version") != 1:
+            raise ValueError("题卡需要当前知识点和支持题卡的会话")
         group = card_teaching.pending_card(dialogue, focus)
         if group is None:
             group = question_cards.prepare_group(
-                {"questions": [question.model_dump() for question in (questions or [])]}, focus)
-            card_teaching.add_card(dialogue, focus, group, after_class=after_class)
+                {"questions": [question.model_dump() for question in (questions or [])]},
+                focus, track_requirements=False)
+            card_teaching.add_card(dialogue, group, after_class=after_class)
         displayed_card = group
         return _card_context(group)
-
-    @tool
-    def mark_card_assisted() -> dict:
-        """给 card 中的未提交题目提供实质提示前调用，标记后续作答是在帮助后提交。
-
-        对未提交的题目只提供思路提示，留给学生自己在题卡上作答并提交。
-        """
-        group = card_teaching.pending_card(dialogue, focus) if focus else None
-        if group is None:
-            raise ValueError("当前知识点没有未完成的题卡")
-        group["assisted"] = True
-        return {"card_id": group["id"], "assisted": True}
 
     context = {
         "phase": "课后" if after_class else "课堂",
@@ -412,27 +381,22 @@ def run(session, *, text=None, card_id=None, answers=None, direction=None):
         **card_context(displayed_card),
         "card_result": card_result,
     }
-    tools = [show_question_card, mark_card_assisted]
+    tools = [show_question_card]
     if student:
         tools.insert(0, record_evidence)
-    if card_candidates:
-        tools.append(confirm_card_evidence)
     if direction is None:
         tools.append(move_focus)
     reply = _reply(context, tools)
 
-    if attempted and card_result is None and not applied[attempted["id"]]:
+    if attempted and not applied[attempted["id"]]:
         _apply_point(attempted, [], student_text, stage)
     for point_id, updates in applied.items():
         point = points[point_id]
-        if student:
-            evidence = "\n".join(dict.fromkeys(ref["quote"] for update in updates
-                for ref in update["evidenceRefs"] if ref["messageId"] == student["messageId"]))
-        else:
-            evidence = "\n".join(dict.fromkeys(update["evidence"] for update in updates))
+        evidence = "\n".join(dict.fromkeys(ref["quote"] for update in updates
+            for ref in update["evidenceRefs"] if ref["messageId"] == student["messageId"]))
         if updates or point is attempted:
             point["assessment_history"].append({"stage": stage,
-                "result": point["status"] if evidence or card_result else "unknown",
+                "result": point["status"] if evidence else "unknown",
                 "studentText": student_text, "evidence": evidence})
 
     _set_focus(dialogue, focus, after_class=after_class)

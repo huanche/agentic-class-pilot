@@ -25,17 +25,17 @@ def ensure_card(dialogue, after_class=False, *, complete=None):
         dialogue["reply"] = f"继续完成「{focus['title']}」的原题卡，选择选项后点击“提交已完成的题目”。"
         return
     group = question_cards.generate(focus, complete or model.complete)
-    add_card(dialogue, focus, group, after_class=after_class)
+    add_card(dialogue, group, after_class=after_class)
+    focus["task_question"] = "\n".join(q["prompt"] for q in group["questions"])
+    focus["latest_question"] = focus["task_question"]
+    focus["question_targets"] = list(dict.fromkeys(r for q in group["questions"] for r in q["target_ids"]))
     dialogue["current_task"] = typed_state.task(dialogue, after_class=after_class)
     dialogue["reply"] = f"一起检查「{focus['title']}」的相关内容。可以分次提交，也可以随时提问。"
 
 
-def add_card(dialogue, focus, group, *, after_class):
+def add_card(dialogue, group, *, after_class):
     group["phase"] = "postclass" if after_class else "discussion"
     dialogue.setdefault("question_groups", []).append(group)
-    focus["task_question"] = "\n".join(q["prompt"] for q in group["questions"])
-    focus["latest_question"] = focus["task_question"]
-    focus["question_targets"] = list(dict.fromkeys(r for q in group["questions"] for r in q["target_ids"]))
 
 
 def grade_submission(dialogue, focus, group_id, answers):
@@ -47,6 +47,10 @@ def grade_submission(dialogue, focus, group_id, answers):
     except ValueError as error:
         raise SessionError(422, str(error), code="INVALID_PAYLOAD") from error
     group.update(updated)
+    return group
+
+
+def _assess_submission(group, answers):
     lines, updates = [], {}
     for q in group["questions"]:
         if q["id"] not in answers:
@@ -74,17 +78,18 @@ def grade_submission(dialogue, focus, group_id, answers):
             # Receiving help is not evidence of failure or independent mastery.
             updates.pop(rid)
     for rid, update in updates.items():
-        update["evidenceRefs"] = [{"cardId": group_id, "questionId": q["id"]}
+        update["evidenceRefs"] = [{"cardId": group["id"], "questionId": q["id"]}
                                   for q in group["questions"]
                                   if rid in q["target_ids"] and q["id"] in group["results"]]
-    return group, list(updates.values()), text
+    return list(updates.values()), text
 
 
 def submit(session, group_id, answers):
     after_class = session["phase"] == "done"
     dialogue = deepcopy(session["dialogue"])
     focus = typed_state.current(dialogue, after_class=after_class)
-    group, updates, text = grade_submission(dialogue, focus, group_id, answers)
+    group = grade_submission(dialogue, focus, group_id, answers)
+    updates, text = _assess_submission(group, answers)
     dialogue["student_text"] = text
     # Partial groups must retain their unanswered children even at a round boundary.
     incomplete = len(group["results"]) < len(group["questions"])
