@@ -38,6 +38,7 @@ def new_dialogue(points: list[dict], *, continuous=False) -> dict:
     dialogue = dict(initial_state(points), curriculum_version=CURRICULUM_VERSION, cards_version=1)
     if continuous and typed_state.active(dialogue):
         dialogue["dialogue_version"] = 1
+        dialogue.pop("current_task", None)
     return dialogue
 
 

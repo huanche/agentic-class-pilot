@@ -52,14 +52,11 @@ def _json(value):
 def _point_context(point):
     if point is None:
         return None
-    result = {key: point[key] for key in ("id", "title", "type", "details", "status")} | {
+    return {key: point[key] for key in ("id", "title", "type", "details", "status")} | {
         "requirements": [{key: item[key] for key in ("id", "text", "status")} for item in point["requirements"]]}
-    if question := (point.get("open_issue") or {}).get("text"):
-        result["open_question"] = question
-    return result
 
 
-def _history(messages, focus, *, resuming, issue_sequence=0):
+def _history(messages, focus, *, resuming):
     recent = set(range(max(0, len(messages) - 24), len(messages)))
     by_point = defaultdict(list)
     for index, message in enumerate(messages):
@@ -69,8 +66,6 @@ def _history(messages, focus, *, resuming, issue_sequence=0):
     if resuming:
         for indices in by_point.values():
             recent.update(indices[-6:])
-        if 1 <= issue_sequence <= len(messages):
-            recent.update(range(max(0, issue_sequence - 3), issue_sequence))
     return [messages[index] for index in sorted(recent)]
 
 
@@ -140,7 +135,6 @@ def _set_focus(dialogue, point, *, after_class):
         dialogue["stage"] = "recall" if point else "wrapup"
         if point is None and all(p["status"] == "mastered" for p in dialogue["points"]):
             dialogue["completion_reason"] = "all_mastered"
-    dialogue["current_task"] = typed_state.task(dialogue, after_class=after_class)
 
 
 def _phase(dialogue, after_class, focus):
@@ -183,14 +177,6 @@ def _next_pending(dialogue, focus, *, after_class):
 
 
 def _resume_topic(dialogue, points, messages):
-    open_issues = [(point, point.get("open_issue") or {}) for point in points.values()]
-    saved_point, saved_issue = max(
-        ((point, issue) for point, issue in open_issues if issue.get("encountered") and issue.get("text")),
-        key=lambda pair: pair[1].get("sequence") or 0, default=(None, {}),
-    )
-    if saved_point:
-        return saved_point, saved_issue
-
     pending = {point_id: point for point_id, point in points.items() if point["status"] != "mastered"}
     latest_chat = (0, None)
     card_mentions = {}
@@ -210,8 +196,8 @@ def _resume_topic(dialogue, points, messages):
             if sequence > latest_card[0]:
                 latest_card = (sequence, point)
     if latest_card[0] >= latest_chat[0]:
-        return latest_card[1], {}
-    return latest_chat[1] or next(iter(pending.values()), None), {}
+        return latest_card[1]
+    return latest_chat[1] or next(iter(pending.values()), None)
 
 
 def _recent_completed_card(dialogue, focus):
@@ -263,14 +249,18 @@ def run(session, *, text=None, card_id=None, answers=None, direction=None):
     resuming = direction is None and after_class and session.get("postclassStage") not in {"remediation", "open"}
     stage = "postclass" if after_class else "recall"
     dialogue = deepcopy(session["dialogue"])
+    dialogue.pop("current_task", None)
     points = {point["id"]: point for point in dialogue["points"]}
+    for point in points.values():
+        # Drop retired annotations from older snapshots on the next teaching turn.
+        point.pop("open_issue", None)
+        point.pop("since_progress", None)
     messages = list(session["messages"])
     focus = typed_state.current(dialogue, after_class=after_class)
-    resume_issue = {}
     if direction is not None:
         focus = _navigation_target(dialogue, focus, direction, after_class=after_class)
     elif resuming:
-        focus, resume_issue = _resume_topic(dialogue, points, messages)
+        focus = _resume_topic(dialogue, points, messages)
     _set_focus(dialogue, focus, after_class=after_class)
 
     student = None
@@ -279,7 +269,7 @@ def run(session, *, text=None, card_id=None, answers=None, direction=None):
         student = {"role": "student", "text": text, "messageId": session.get("_studentMessageId") or uuid4().hex,
                    "pointId": focus["id"] if focus else None, "phase": _phase(dialogue, after_class, focus)}
         messages.append(student)
-    recent = _history(messages, focus, resuming=resuming, issue_sequence=resume_issue.get("sequence") or 0)
+    recent = _history(messages, focus, resuming=resuming)
     visible = {message["messageId"]: message for message in recent if message.get("messageId")}
     attempted = focus if student and focus and focus["status"] != "mastered" else None
     applied = defaultdict(list)
@@ -329,8 +319,6 @@ def run(session, *, text=None, card_id=None, answers=None, direction=None):
             point = points[point_id]
             accepted = _apply_point(point, changes, student_text, stage)
             applied[point_id].extend(accepted)
-            if any(update["status"] == "demonstrated" for update in accepted):
-                point["since_progress"] = 0
         result = {"progress": [_point_context(points[point_id]) for point_id in updates],
                   "focus": _point_context(focus)}
         if active and active["status"] == "mastered":
@@ -364,28 +352,6 @@ def run(session, *, text=None, card_id=None, answers=None, direction=None):
         if not set(requirement_ids) <= card_candidates.keys():
             raise ValueError("只能确认本轮题卡判分提供的候选要求")
         return apply_evidence({attempted["id"]: [card_candidates[rid] for rid in dict.fromkeys(requirement_ids)]})
-
-    @tool
-    def update_open_question(point_id: str, quote: str | None) -> dict:
-        """保存本轮结束后仍待解决的学生具体追问，或标记已有追问已解决。
-
-        保存时逐字引用本轮学生消息中能说清问题的原文。换了知识点仍使用追问所讨论的知识点 ID。
-        quote 为 null 表示已有追问已得到回答或学生已理解。课后清除当前已掌握知识点的追问时，
-        工具会返回接下来的 focus。普通回应和新知识点的布置不需要记录。
-        """
-        point = points.get(point_id)
-        if point is None:
-            raise ValueError("追问必须对应本课知识点")
-        if quote is None:
-            cleared = point.pop("open_issue", None)
-            result = {"point_id": point_id, "open_question": None}
-            if cleared and after_class and direction is None and point is focus and point["status"] == "mastered":
-                result.update(switch_focus(_next_pending(dialogue, point, after_class=after_class)))
-            return result
-        if student is None or not quote.strip() or quote not in student["text"]:
-            raise ValueError("待解决追问必须逐字引用本轮学生消息")
-        point["open_issue"] = {"text": quote, "sequence": len(messages), "encountered": True}
-        return {"point_id": point_id, "open_question": quote}
 
     @tool
     def move_focus(point_id: str | None, skip_quote: str = "") -> dict:
@@ -449,15 +415,10 @@ def run(session, *, text=None, card_id=None, answers=None, direction=None):
         "student_message_id": student["messageId"] if student else None,
         **card_context(displayed_card),
         "card_result": card_result,
-        "review_recent_dialogue": bool(focus and focus.get("since_progress", 0) >= 3),
     }
-    if resume_issue:
-        context["resume_issue"] = resume_issue["text"]
     tools = [show_question_card, mark_card_assisted]
     if student:
         tools.insert(0, record_evidence)
-    if student or any(point.get("open_issue") for point in points.values()):
-        tools.append(update_open_question)
     if card_candidates:
         tools.append(confirm_card_evidence)
     if direction is None:
@@ -466,8 +427,6 @@ def run(session, *, text=None, card_id=None, answers=None, direction=None):
 
     if attempted and card_result is None and not applied[attempted["id"]]:
         _apply_point(attempted, [], student_text, stage)
-    if attempted and not any(update["status"] == "demonstrated" for update in applied[attempted["id"]]):
-        attempted["since_progress"] = attempted.get("since_progress", 0) + 1
     for point_id, updates in applied.items():
         point = points[point_id]
         if student:

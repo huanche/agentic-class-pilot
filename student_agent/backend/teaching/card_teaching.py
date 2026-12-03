@@ -26,6 +26,7 @@ def ensure_card(dialogue, after_class=False, *, complete=None):
         return
     group = question_cards.generate(focus, complete or model.complete)
     add_card(dialogue, focus, group, after_class=after_class)
+    dialogue["current_task"] = typed_state.task(dialogue, after_class=after_class)
     dialogue["reply"] = f"一起检查「{focus['title']}」的相关内容。可以分次提交，也可以随时提问。"
 
 
@@ -35,7 +36,6 @@ def add_card(dialogue, focus, group, *, after_class):
     focus["task_question"] = "\n".join(q["prompt"] for q in group["questions"])
     focus["latest_question"] = focus["task_question"]
     focus["question_targets"] = list(dict.fromkeys(r for q in group["questions"] for r in q["target_ids"]))
-    dialogue["current_task"] = typed_state.task(dialogue, after_class=after_class)
 
 
 def grade_submission(dialogue, focus, group_id, answers):
