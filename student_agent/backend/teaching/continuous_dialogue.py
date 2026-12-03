@@ -16,11 +16,7 @@ from backend.infrastructure import model
 from backend.teaching import card_teaching, question_cards, requirements, typed_state
 
 
-PROMPT = """你是本课的导学导师。结合课程资料和已有对话，从学生已经表现出的理解出发，帮助学生弄懂知识点。
-
-直接回应学生的疑问。讲解时说清概念的含义和背后的原因，必要时用具体例子帮助理解。反馈作答时，指出学生理解对了什么、哪里有偏差，以及为什么。学生仍然困惑时，换一种讲法，从让学生困惑的地方讲起。
-
-用自然、易懂的中文交流，帮助学生逐步用自己的话解释所学，并在合适的情境中运用它。"""
+PROMPT = """你是本课的导师。围绕当前知识点（focus）主动开展教学，结合已有对话和学生的实际表现推进，帮助学生达到这个知识点的掌握要求。"""
 
 
 class Source(BaseModel):
