@@ -16,7 +16,11 @@ from backend.infrastructure import model
 from backend.teaching import card_teaching, question_cards, requirements, typed_state
 
 
-PROMPT = """你是本课的导师。围绕当前知识点（focus）主动开展教学，结合已有对话和学生的实际表现推进，帮助学生达到这个知识点的掌握要求。"""
+PROMPT = """你是本课的导师。围绕当前知识点（focus）主动开展教学，结合已有对话和学生的实际表现推进，帮助学生达到这个知识点的掌握要求。
+收到题卡提交后，先判断这次作答证明了哪些掌握要求，能确认的先记录，再根据更新后的进度回复。
+判定时只看题目要求学生作出的区分和学生实际选的内容。题卡解析和导师之前讲过的事实不算学生的作答。
+如果因此进入下一个知识点，先反馈学生刚才证明了什么，再衔接新知识点的教学。
+仍有缺口时，针对具体缺口给反馈或请学生解释；只有下一题能评估新的缺口或学生希望继续练习时才发新题。"""
 
 
 class Source(BaseModel):
@@ -30,6 +34,16 @@ class Confirmation(BaseModel):
     point_id: str
     requirement_id: str
     sources: list[Source] = Field(min_length=1, max_length=8)
+
+
+class CardAssessment(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    requirement_id: str
+    question_ids: list[str] = Field(min_length=1, max_length=4)
+    justification: str = Field(min_length=1, description=(
+        "写明要求包含的判定要点，以及学生作答已经证明了哪些要点。"))
+    unproven_parts: list[str] = Field(description=(
+        "逐项列出本轮题卡没有证明的要点。只在题目和所选答案足以证明整条要求时填空列表。"))
 
 
 class CardQuestion(BaseModel):
@@ -262,21 +276,39 @@ def run(session, *, text=None, card_id=None, answers=None, direction=None):
     applied = defaultdict(list)
     displayed_card = None
     card_result = None
+    card_quotes = {}
     student_text = text or ""
 
     if card_id is not None:
         group = card_teaching.grade_submission(dialogue, focus, card_id, answers)
+        submitted_point_id = focus["id"]
         displayed_card = group
         group["last_submission_sequence"] = len(messages) + 1
         remaining = len(group["questions"]) - len(group["results"])
-        card_result = {"card_id": card_id, "submitted": {key: group["results"][key] for key in answers},
-                       "remaining": remaining}
+        assisted_ids = set(group.get("assisted_question_ids", []))
+        card_quotes = {
+            q["id"]: f"{q['prompt']}：选择 {q['options'][answers[q['id']]]}"
+            for q in group["questions"]
+            if q["id"] in answers and group["results"][q["id"]]["correct"]
+            and not group.get("assisted") and q["id"] not in assisted_ids
+        }
+        student_text = "\n".join(card_quotes.values())
+        submitted_results = {key: dict(group["results"][key]) for key in answers}
+        for key in card_quotes:
+            # 判分解析是给学生的反馈，不参与这次掌握证据判断。
+            submitted_results[key].pop("explanation", None)
+        card_result = {"card_id": card_id, "submitted": submitted_results,
+                       "remaining": remaining, "eligible_question_ids": list(card_quotes)}
 
     def card_context(current_card=None):
         if current_card is None and focus:
             current_card = card_teaching.pending_card(dialogue, focus)
+        card = _card_context(current_card) if current_card else None
+        if card and card["id"] == card_id:
+            for key in card_quotes:
+                card["results"][key].pop("explanation", None)
         return {
-            "card": _card_context(current_card) if current_card else None,
+            "card": card,
             "card_history": [_card_context(group) for group in dialogue.get("question_groups", [])
                              if focus and group["point_id"] == focus["id"] and group is not current_card],
         }
@@ -323,6 +355,51 @@ def run(session, *, text=None, card_id=None, answers=None, direction=None):
         return apply_evidence(_evidence(points, visible, confirmations, turn_numbers), turns=turns)
 
     @tool
+    def assess_card_evidence(assessments: list[CardAssessment]) -> dict:
+        """在回复前，评估本轮题卡对掌握要求的覆盖情况。系统只确认 unproven_parts 为空的要求。
+
+        只引用 card_result.eligible_question_ids 中独立答对的题。按题干和学生所选内容判断实际考查了什么。
+        对照要求原文逐项核对事实、位置、条件、原因或步骤。假设学生只知道题目直接考到的部分，
+        其余部分完全不知道，如果仍能选对，就不能确认整条要求。
+        例如，要求回答操作的类型和位置，只选对「插入」不能证明知道插入位置，即使解析已经给出了位置。
+        只认得正确选项也不能据此确认需要解释、论证或实际设计的能力。
+        即使选对的题只覆盖了部分要求，也可以提交评估。把剩余缺口填入 unproven_parts 并请学生补充。
+        """
+        point = points[submitted_point_id]
+        requirement_ids = {item["id"] for item in point["requirements"]}
+        selected_ids = [item.requirement_id for item in assessments]
+        if not set(selected_ids) <= requirement_ids or len(set(selected_ids)) != len(selected_ids):
+            raise ValueError("掌握确认必须对应本轮题卡所在知识点的有效要求，每项最多提交一次")
+        updates = []
+        for item in assessments:
+            question_ids = list(dict.fromkeys(item.question_ids))
+            if not set(question_ids) <= card_quotes.keys():
+                raise ValueError("只能引用本轮提交中独立答对的题目")
+            if item.unproven_parts:
+                continue
+            quotes = [card_quotes[qid] for qid in question_ids]
+            updates.append({"requirement_id": item.requirement_id, "status": "demonstrated",
+                            "evidence": "\n".join(quotes), "gap": "",
+                            "evidenceRefs": [{"cardId": card_id, "questionId": qid} for qid in question_ids],
+                            "sourceText": "\n".join(quotes),
+                            "sources": [{"turn": len(messages) + 1, "quote": quote} for quote in quotes]})
+        if not updates:
+            return {"focus": _point_context(focus), "progress": []}
+        turns = [message["text"] if message["role"] == "student" else "" for message in messages]
+        return apply_evidence({submitted_point_id: updates}, turns=[*turns, student_text])
+
+    @tool
+    def mark_card_assisted(question_ids: list[str]) -> dict:
+        """给待做题卡的题目提供实质性提示前，标记对应题目。这些题仍可提交和判分。"""
+        group = card_teaching.pending_card(dialogue, focus) if focus else None
+        pending_ids = {q["id"] for q in group["questions"] if q["id"] not in group["results"]} if group else set()
+        if not question_ids or not set(question_ids) <= pending_ids:
+            raise ValueError("只能标记当前待做题卡中未提交的题目")
+        assisted_ids = sorted(set(group.get("assisted_question_ids", [])) | set(question_ids))
+        group["assisted_question_ids"] = assisted_ids
+        return {"card_id": group["id"], "assisted_question_ids": assisted_ids}
+
+    @tool
     def move_focus(point_id: str | None, skip_quote: str = "") -> dict:
         """切换到本课知识点，并返回新知识点的历史和待做题卡。
 
@@ -349,7 +426,7 @@ def run(session, *, text=None, card_id=None, answers=None, direction=None):
         发新题时传入仅包含一道题的 questions。填写 prompt（题干）、options（2–4 个不同选项）、
         answer（正确选项的下标，从 0 开始）、explanation（判分解析）。
         系统会打乱选项，题干和解析请引用选项文字。有未提交的题卡时，省略 questions 可重新显示原题卡。
-        学生提交后如需继续练习，再调用本工具发下一张题卡。
+        学生提交后先反馈并推进教学，需要针对新的缺口练习或学生主动要求练习时再发下一张。
         """
         nonlocal displayed_card
         if not focus or dialogue.get("cards_version") != 1:
@@ -384,6 +461,10 @@ def run(session, *, text=None, card_id=None, answers=None, direction=None):
     tools = [show_question_card]
     if student:
         tools.insert(0, record_evidence)
+        if focus and card_teaching.pending_card(dialogue, focus):
+            tools.append(mark_card_assisted)
+    if card_quotes:
+        tools.insert(0, assess_card_evidence)
     if direction is None:
         tools.append(move_focus)
     reply = _reply(context, tools)
@@ -392,8 +473,11 @@ def run(session, *, text=None, card_id=None, answers=None, direction=None):
         _apply_point(attempted, [], student_text, stage)
     for point_id, updates in applied.items():
         point = points[point_id]
-        evidence = "\n".join(dict.fromkeys(ref["quote"] for update in updates
-            for ref in update["evidenceRefs"] if ref["messageId"] == student["messageId"]))
+        if student:
+            evidence = "\n".join(dict.fromkeys(ref["quote"] for update in updates
+                for ref in update["evidenceRefs"] if ref["messageId"] == student["messageId"]))
+        else:
+            evidence = "\n".join(dict.fromkeys(update["evidence"] for update in updates))
         if updates or point is attempted:
             point["assessment_history"].append({"stage": stage,
                 "result": point["status"] if evidence else "unknown",
