@@ -276,9 +276,14 @@ export default function StudentApp() {
   async function submitCard(cardId, answers) {
     const log = chatLog.current;
     const scrollTop = log?.scrollTop;
-    await perform(phase === "postclass" ? "postclass_answer" : "submit_answer", { cardId, answers });
+    const updated = await perform(phase === "postclass" ? "postclass_answer" : "submit_answer", { cardId, answers });
     if (log && scrollTop !== undefined) requestAnimationFrame(() => {
-      if (chatLog.current === log) log.scrollTop = scrollTop;
+      if (chatLog.current !== log) return;
+      const feedback = continuousDialogue && updated
+        ? log.querySelector(`[data-card-id="${CSS.escape(cardId)}"] .question-group__feedback`) : null;
+      log.scrollTop = feedback
+        ? feedback.getBoundingClientRect().top - log.getBoundingClientRect().top + log.scrollTop - 8
+        : scrollTop;
     });
   }
 
@@ -424,6 +429,7 @@ export default function StudentApp() {
               <div className="msg__bubble">{item.message.role !== "student" && STAGE_TITLES[item.message.phase]
                 && <span className="msg__stage">{stageTitle(item.message.phase)}</span>}{item.message.text}</div>
             </div> : <div className="msg msg--ai" data-active-card={item.group.active ? "" : undefined} key={item.key}
+              data-card-id={item.group.id}
               data-anchor={item.key} data-after-class={item.afterClass || undefined} tabIndex={-1}>
               <div className="msg__avatar">AI</div>
               <div className="msg__bubble question-group__bubble"><QuestionGroup group={item.group}

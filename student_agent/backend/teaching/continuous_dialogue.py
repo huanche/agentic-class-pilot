@@ -69,8 +69,11 @@ def _message_context(messages):
              "point_id": message.get("pointId")} for message in messages]
 
 
-def _card_context(group):
+def _card_context(group, *, submitted=None):
     card = question_cards.public_group(group)
+    if submitted is not None:
+        card["questions"] = [question for question in card["questions"] if question["id"] in submitted]
+        card["results"] = {key: card["results"][key] for key in submitted}
     for question in card["questions"]:
         if result := card["results"].get(question["id"]):
             choice = result.get("choice")
@@ -183,9 +186,11 @@ def _resume_topic(dialogue, points, messages):
             card_mentions[card_id] = sequence
 
     latest_card = (-1, None)
-    for point in pending.values():
-        card = card_teaching.pending_card(dialogue, point)
-        if card and card["results"]:
+    for card in dialogue.get("question_groups", []):
+        point = pending.get(card["point_id"])
+        question_count = len(card["questions"])
+        result_count = len(card["results"])
+        if point and result_count and (question_count == 1 or result_count < question_count):
             # Older snapshots only have the tutor message that displayed the card.
             sequence = card.get("last_submission_sequence", card_mentions.get(card["id"], 0))
             if sequence > latest_card[0]:
@@ -283,11 +288,11 @@ def run(session, *, text=None, card_id=None, answers=None, direction=None):
         card_result = {"card_id": card_id, "submitted": {key: group["results"][key] for key in answers},
                        "remaining": remaining}
 
-    def card_context(current_card=None):
+    def card_context(current_card=None, *, submitted=None):
         if current_card is None and focus:
             current_card = card_teaching.pending_card(dialogue, focus)
         recent_card = _recent_completed_card(dialogue, focus)
-        result = {"card": _card_context(current_card) if current_card else None}
+        result = {"card": _card_context(current_card, submitted=submitted) if current_card else None}
         if recent_card and recent_card is not current_card:
             result["recent_completed_card"] = _card_context(recent_card)
         return result
@@ -351,19 +356,26 @@ def run(session, *, text=None, card_id=None, answers=None, direction=None):
 
     @tool
     def show_question_card(questions: list[CardQuestion] | None = None) -> dict:
-        """把当前知识点的单选或判断题发成可点击的题卡。学生在卡片上选择并提交后，系统会判分并显示解析。
+        """把当前知识点的一道单选或判断题发成可点击的题卡。学生在卡片上选择并提交后，系统会判分并显示解析。
 
-        发新题时传入 questions（1–4 题）。每题填写 prompt（题干）、options（2–4 个不同选项）、
+        发新题时传入仅包含一道题的 questions。填写 prompt（题干）、options（2–4 个不同选项）、
         answer（正确选项的下标，从 0 开始）、explanation（判分解析）。
-        系统会打乱选项，题干和解析请引用选项文字。有未做完的题卡时，省略 questions，学生会看到原题卡。
+        系统会打乱选项，题干和解析请引用选项文字。有未提交的题卡时，省略 questions 可重新显示原题卡。
+        学生提交后如需继续练习，再调用本工具发下一张题卡。
         """
         nonlocal displayed_card
         if not focus or dialogue.get("cards_version") != 1:
             raise ValueError("题卡需要当前知识点和支持题卡的会话")
+        if questions is not None and len(questions) != 1:
+            raise ValueError("每张题卡只能包含一道题")
         group = card_teaching.pending_card(dialogue, focus)
+        if group is not None and questions is not None:
+            raise ValueError("请等待学生完成当前题卡；如需显示原题卡，请省略 questions")
         if group is None:
+            if questions is None:
+                raise ValueError("没有待做题卡；发新题时请传入一道题")
             group = question_cards.prepare_group(
-                {"questions": [question.model_dump() for question in (questions or [])]},
+                {"questions": [questions[0].model_dump()]},
                 focus, track_requirements=False)
             card_teaching.add_card(dialogue, group, after_class=after_class)
         displayed_card = group
@@ -378,7 +390,7 @@ def run(session, *, text=None, card_id=None, answers=None, direction=None):
         "history": _message_context(recent[:-1] if student else recent),
         "student_message": student["text"] if student else None,
         "student_message_id": student["messageId"] if student else None,
-        **card_context(displayed_card),
+        **card_context(displayed_card, submitted=answers if card_result else None),
         "card_result": card_result,
     }
     tools = [show_question_card]
