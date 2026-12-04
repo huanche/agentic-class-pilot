@@ -69,11 +69,8 @@ def _message_context(messages):
              "point_id": message.get("pointId")} for message in messages]
 
 
-def _card_context(group, *, submitted=None):
+def _card_context(group):
     card = question_cards.public_group(group)
-    if submitted is not None:
-        card["questions"] = [question for question in card["questions"] if question["id"] in submitted]
-        card["results"] = {key: card["results"][key] for key in submitted}
     for question in card["questions"]:
         if result := card["results"].get(question["id"]):
             choice = result.get("choice")
@@ -201,17 +198,6 @@ def _resume_topic(dialogue, points, messages):
     return latest_chat[1] or next(iter(pending.values()), None)
 
 
-def _recent_completed_card(dialogue, focus):
-    cards = [group for group in dialogue.get("question_groups", [])
-             if group["results"] and len(group["results"]) == len(group["questions"])]
-    if focus:
-        topic_cards = [group for group in cards if group["point_id"] == focus["id"]]
-        cards = topic_cards or cards
-    last_id = dialogue.get("last_completed_card_id")
-    return max(reversed(cards), key=lambda group: (group["id"] == last_id, group.get("completed_sequence", 0)),
-               default=None)
-
-
 def _reply(context, tools):
     deadline = monotonic() + 90
 
@@ -283,20 +269,17 @@ def run(session, *, text=None, card_id=None, answers=None, direction=None):
         displayed_card = group
         group["last_submission_sequence"] = len(messages) + 1
         remaining = len(group["questions"]) - len(group["results"])
-        if not remaining:
-            group["completed_sequence"] = group["last_submission_sequence"]
-            dialogue["last_completed_card_id"] = card_id
         card_result = {"card_id": card_id, "submitted": {key: group["results"][key] for key in answers},
                        "remaining": remaining}
 
-    def card_context(current_card=None, *, submitted=None):
+    def card_context(current_card=None):
         if current_card is None and focus:
             current_card = card_teaching.pending_card(dialogue, focus)
-        recent_card = _recent_completed_card(dialogue, focus)
-        result = {"card": _card_context(current_card, submitted=submitted) if current_card else None}
-        if recent_card and recent_card is not current_card:
-            result["recent_completed_card"] = _card_context(recent_card)
-        return result
+        return {
+            "card": _card_context(current_card) if current_card else None,
+            "card_history": [_card_context(group) for group in dialogue.get("question_groups", [])
+                             if focus and group["point_id"] == focus["id"] and group is not current_card],
+        }
 
     def switch_focus(target):
         nonlocal focus
@@ -362,6 +345,7 @@ def run(session, *, text=None, card_id=None, answers=None, direction=None):
     def show_question_card(questions: list[CardQuestion] | None = None) -> dict:
         """把当前知识点的一道单选或判断题发成可点击的题卡。学生在卡片上选择并提交后，系统会判分并显示解析。
 
+        发新题前参考 card 和 card_history，避免重复已有题目或只改题干措辞。
         发新题时传入仅包含一道题的 questions。填写 prompt（题干）、options（2–4 个不同选项）、
         answer（正确选项的下标，从 0 开始）、explanation（判分解析）。
         系统会打乱选项，题干和解析请引用选项文字。有未提交的题卡时，省略 questions 可重新显示原题卡。
@@ -394,7 +378,7 @@ def run(session, *, text=None, card_id=None, answers=None, direction=None):
         "history": _message_context(recent[:-1] if student else recent),
         "student_message": student["text"] if student else None,
         "student_message_id": student["messageId"] if student else None,
-        **card_context(displayed_card, submitted=answers if card_result else None),
+        **card_context(displayed_card),
         "card_result": card_result,
     }
     tools = [show_question_card]

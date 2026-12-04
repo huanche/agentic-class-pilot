@@ -426,7 +426,7 @@ def test_saved_card_grades_without_updating_mastery_and_remains_available(provid
     apply(session, service.classroom_turn, "我刚才选了什么？")
     context = tutor_input(inputs[-1])
     assert context["card_result"] is None
-    previous = context["recent_completed_card"]
+    previous, = context["card_history"]
     assert previous["id"] == card["id"] and previous["results"]["q1"]["choice"] == choice
     assert previous["results"]["q1"]["choice_text"] == choice_text
     assert previous["results"]["q1"]["explanation"] == "Push 是插入操作。"
@@ -487,7 +487,10 @@ def test_resume_uses_newest_student_work_across_chat_and_partial_cards(provider,
     card = service.describe_session(session)["questionGroups"][-1]
     packets.append("这次选错了，压入发生在栈顶。")
     session = apply(session, service.card_turn, card["id"], {"q1": card["questions"][0]["options"].index("栈底")})
-    assert [q["id"] for q in tutor_input(inputs[-1])["card"]["questions"]] == ["q1"]
+    submitted_card = tutor_input(inputs[-1])["card"]
+    assert [q["id"] for q in submitted_card["questions"]] == ["q1", "q2"]
+    assert "answer" not in submitted_card["questions"][1]
+    assert set(submitted_card["results"]) == {"q1"}
     if newer_chat:
         packets.extend(["再看看栈的顺序。", "可以用盘子来想。", "这是刚才那张题卡。"])
         session = apply(session, service.navigate_point_turn, "previous")
@@ -527,7 +530,7 @@ def test_resume_after_a_card_is_completed(provider, question_count, expected_poi
     assert tutor_input(inputs[-1])["focus"]["id"] == expected_point
 
 
-def test_question_card_review_prefers_completed_card_for_current_point(provider):
+def test_question_card_history_is_scoped_to_the_current_point(provider):
     packets, inputs = provider
     points = [{"id": point_id, "title": title, "type": "memory",
                "details": {"statement": title, "requiredElements": [title]}}
@@ -556,9 +559,40 @@ def test_question_card_review_prefers_completed_card_for_current_point(provider)
     session = apply(session, service.navigate_point_turn, "previous")
     apply(session, service.classroom_turn, "我当时选了什么？")
     for request in inputs[-2:]:
-        recent = tutor_input(request)["recent_completed_card"]
+        recent, = tutor_input(request)["card_history"]
         assert recent["id"] == cards[0]["id"]
         assert recent["results"]["q1"]["explanation"] == "正确位置是栈顶。"
+
+
+def test_card_history_keeps_every_previous_card_on_a_submission_turn(provider):
+    packets, inputs = provider
+    session = lesson()
+    cards = []
+    for index in range(6):
+        prompt = f"第 {index + 1} 道栈的练习题"
+        packets.extend([tools_packet(("show_question_card", {"questions": [
+            {"prompt": prompt, "options": ["后进先出", "先进先出"], "answer": 0,
+             "explanation": "栈是后进先出的。"},
+        ]})), "试试这道题。"])
+        if not cards:
+            session = apply(session, service.start_discussion)
+        else:
+            previous = cards[-1]
+            choice = previous["questions"][0]["options"].index("后进先出")
+            session = apply(session, service.card_turn, previous["id"], {"q1": choice})
+        cards.append(service.describe_session(session)["questionGroups"][-1])
+
+    last = cards[-1]
+    choice = last["questions"][0]["options"].index("后进先出")
+    packets.append("这题也答对了。")
+    apply(session, service.card_turn, last["id"], {"q1": choice})
+    context = tutor_input(inputs[-1])
+    assert context["card"]["id"] == last["id"]
+    assert [card["id"] for card in context["card_history"]] == [card["id"] for card in cards[:-1]]
+    for remembered, original in zip(context["card_history"], cards):
+        assert remembered["questions"] == original["questions"]
+        assert remembered["results"]["q1"]["correct"]
+        assert remembered["results"]["q1"]["choice_text"] == "后进先出"
 
 
 def test_assistant_text_cannot_become_evidence_and_original_student_message_is_retained(provider):
