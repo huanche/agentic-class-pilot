@@ -1,8 +1,9 @@
 import { test, expect } from '@playwright/test';
 
-test('formal student card stays in the teacher timeline and accepts follow-up questions', async ({ page }) => {
+async function checkCardConversation(page, nextCard) {
   const courses = [{ id: 'c', title: '课程', lessons: [{ id: 'lesson', title: '题卡课时', week: 1, playerUrl: '/demo-player' }] }];
   let view = { sessionId: 's', userId: 'u', lessonId: 'lesson', courses, phase: 'discussion', typedTeaching: true,
+    continuousDialogue: nextCard,
     agentStage: 'recall', stateVersion: 1, contentGeneration: 0, currentTaskPublic: { taskId: 't' },
     messages: [{ role: 'assistant', text: '请完成这张题卡。', cardId: 'g' }], postclassMessages: [],
     questionGroups: [{ id: 'g', point_id: 'p', active: true,
@@ -27,8 +28,15 @@ test('formal student card stays in the teacher timeline and accepts follow-up qu
       if (command.payload.cardId) {
         expect(command.payload.answers).toEqual({ q1: 0 });
         view.questionGroups[0].results.q1 = { choice: 0, correct: true, answer: 0, explanation: '叶绿体吸收光能' };
-        view.agentStage = 'wrapup';
-        view.reviewingCard = true;
+        if (nextCard) {
+          view.messages.push({ role: 'assistant', text: '答对了，叶绿体吸收光能。', cardId: 'next' });
+          view.questionGroups[0].active = false;
+          view.questionGroups.push({ id: 'next', point_id: 'p', active: true, phase: 'discussion',
+            questions: [{ id: 'q1', prompt: '植物利用什么能量？', options: ['光能', '电能'] }], results: {} });
+        } else {
+          view.agentStage = 'wrapup';
+          view.reviewingCard = true;
+        }
       } else {
         expect(command.payload.text).toBe('为什么是叶绿体？');
         view.messages.push({ role: 'student', text: '为什么是叶绿体？' },
@@ -47,16 +55,34 @@ test('formal student card stays in the teacher timeline and accepts follow-up qu
   const log = page.getByRole('log');
   const scrollBefore = await log.evaluate(element => element.scrollTop);
   await submit.click();
-  await expect(page.getByText('叶绿体吸收光能')).toBeVisible();
+  const explanation = log.getByText('解析：叶绿体吸收光能');
+  await expect(explanation).toBeVisible();
   await expect(page.getByText('回答正确 √')).toBeVisible();
   await expect(page.getByText('你的答案：叶绿体')).toBeVisible();
   await expect(page.locator('.msg--me')).toHaveCount(0);
-  expect(await log.evaluate(element => element.scrollTop)).toBeLessThanOrEqual(scrollBefore + 5);
+  if (nextCard) {
+    const fresh = log.getByRole('group', { name: '植物利用什么能量？' });
+    await expect(explanation).toBeInViewport({ ratio: 1 });
+    await expect(fresh.getByText('植物利用什么能量？', { exact: true })).toBeInViewport();
+    await expect(fresh.getByLabel('光能', { exact: true })).toBeEnabled();
+    await expect(log.getByRole('button', { name: /上一题|下一题/ })).toHaveCount(0);
+    expect(await log.evaluate(element => element.scrollTop)).toBeGreaterThan(scrollBefore + 5);
+  } else {
+    expect(await log.evaluate(element => element.scrollTop)).toBeLessThanOrEqual(scrollBefore + 5);
+  }
   await page.getByRole('textbox', { name: '输入复述或讨论' }).fill('为什么是叶绿体？');
   await page.getByRole('button', { name: '发送' }).click();
   await expect(page.getByText('因为叶绿体含有叶绿素。')).toBeVisible();
   expect(await page.evaluate(() => Boolean(document.querySelector('.question-group')
     .compareDocumentPosition(document.querySelector('.msg--me')) & Node.DOCUMENT_POSITION_FOLLOWING))).toBe(true);
+}
+
+test('formal student card stays in the teacher timeline and accepts follow-up questions', async ({ page }) => {
+  await checkCardConversation(page, false);
+});
+
+test('submitting a single-question card keeps its explanation in view when the next card arrives', async ({ page }) => {
+  await checkCardConversation(page, true);
 });
 
 test('group submits only selected children and restores remaining questions', async ({ page }, testInfo) => {

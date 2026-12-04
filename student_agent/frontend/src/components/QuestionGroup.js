@@ -9,16 +9,17 @@ export default function QuestionGroup({ group, busy, onSubmit }) {
   useEffect(() => { setAnswers({}); setQuestionIndex(0); }, [group?.id]);
   if (!group) return null;
   const results = group.results || {};
+  const multiple = group.questions.length > 1;
   const question = group.questions[questionIndex];
   const selected = question && !results[question.id] && answers[question.id] !== undefined
     ? { [question.id]: answers[question.id] } : {};
   return <section className="question-group" aria-label="知识点练习">
     <h4>知识点练习</h4>
-    <p>第 {questionIndex + 1} / {group.questions.length} 题 · 可在下方输入框随时向 AI 提问。</p>
+    {multiple && <p>第 {questionIndex + 1} / {group.questions.length} 题 · 可在下方输入框随时向 AI 提问。</p>}
     {[question].map((question) => {
       const result = results[question.id];
       return <fieldset className="question-group__question" key={question.id} disabled={busy || Boolean(result)}>
-        <legend>{questionIndex + 1}. {question.prompt}</legend>
+        <legend>{multiple && `${questionIndex + 1}. `}{question.prompt}</legend>
         {question.options.map((option, choice) => <label className="question-group__option" key={choice}>
           <input type="radio" name={`question-${group.id}-${question.id}`} value={choice}
             checked={(result ? result.choice : answers[question.id]) === choice}

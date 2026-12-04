@@ -40,17 +40,17 @@ def ensure_card(dialogue, after_class=False, *, complete=None):
         dialogue["reply"] = f"继续完成「{focus['title']}」的原题卡，选择选项后点击“提交已完成的题目”。"
         return
     group = question_cards.generate(focus, complete or model.complete)
-    add_card(dialogue, focus, group, after_class=after_class)
-    dialogue["reply"] = f"一起检查「{focus['title']}」的相关内容。可以分次提交，也可以随时提问。"
-
-
-def add_card(dialogue, focus, group, *, after_class):
-    group["phase"] = "postclass" if after_class else "discussion"
-    dialogue.setdefault("question_groups", []).append(group)
+    add_card(dialogue, group, after_class=after_class)
     focus["task_question"] = "\n".join(q["prompt"] for q in group["questions"])
     focus["latest_question"] = focus["task_question"]
     focus["question_targets"] = list(dict.fromkeys(r for q in group["questions"] for r in q["target_ids"]))
     dialogue["current_task"] = typed_state.task(dialogue, after_class=after_class)
+    dialogue["reply"] = f"一起检查「{focus['title']}」的相关内容。可以分次提交，也可以随时提问。"
+
+
+def add_card(dialogue, group, *, after_class):
+    group["phase"] = "postclass" if after_class else "discussion"
+    dialogue.setdefault("question_groups", []).append(group)
 
 
 def grade_submission(dialogue, focus, group_id, answers):
@@ -61,8 +61,12 @@ def grade_submission(dialogue, focus, group_id, answers):
         updated = question_cards.grade(group, answers)
     except ValueError as error:
         raise SessionError(422, str(error), code="INVALID_PAYLOAD") from error
-    # 选择题由存储的标准选项判分，然后把判分结果转成要求级的掌握证据。
     group.update(updated)
+    return group
+
+
+def _assess_submission(focus, group, answers):
+    # 原有题组将判分结果转成要求级的掌握证据。
     history = focus["assessment_history"]
     current_turn = len(history) + 1
     assisted_ids = set(group.get("assisted_question_ids", []))
@@ -108,7 +112,7 @@ def grade_submission(dialogue, focus, group_id, answers):
             status, gap = "demonstrated", ""
         cited_questions = wrong if wrong else related
         updates.append({"requirement_id": rid, "status": status, "sources": cited,
-                        "evidenceRefs": [{"cardId": group_id, "questionId": q["id"]}
+                        "evidenceRefs": [{"cardId": group["id"], "questionId": q["id"]}
                                          for q in cited_questions if q["id"] in sources],
                         "evidence": "\n".join(source["quote"] for source in cited), "gap": gap})
 
@@ -118,14 +122,15 @@ def grade_submission(dialogue, focus, group_id, answers):
         answer_result = "assisted_correct" if assisted else "correct"
     else:
         answer_result = "partial" if correct_count else "incorrect"
-    return group, updates, text, answer_result
+    return updates, text, answer_result
 
 
 def submit(session, group_id, answers):
     after_class = session["phase"] == "done"
     dialogue = deepcopy(session["dialogue"])
     focus = typed_state.current(dialogue, after_class=after_class)
-    group, updates, text, answer_result = grade_submission(dialogue, focus, group_id, answers)
+    group = grade_submission(dialogue, focus, group_id, answers)
+    updates, text, answer_result = _assess_submission(focus, group, answers)
     dialogue["student_text"] = text
     # 未完成的题组可以分次提交，整组完成时才消耗轮数。
     incomplete = len(group["results"]) < len(group["questions"])
