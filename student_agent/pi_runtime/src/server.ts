@@ -1,5 +1,5 @@
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { randomUUID } from "node:crypto";
+﻿import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { randomUUID } from "node:crypto";`nimport { Agent } from "@earendil-works/pi-agent-core";`nimport type { Model } from "@earendil-works/pi-ai";
 
 type Active = { controller: AbortController };
 const active = new Map<string, Active>();
@@ -14,7 +14,7 @@ const thinking = /^(1|true)$/i.test(process.env.STUDENT_AGENT_ENABLE_THINKING ||
 function json(res: ServerResponse, status: number, body: object) { res.writeHead(status, {"Content-Type":"application/json; charset=utf-8"}); res.end(JSON.stringify(body)); }
 function sse(res: ServerResponse, event: string, data: object) { res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); }
 async function body(req: IncomingMessage): Promise<any> { let raw=""; for await (const chunk of req) raw += chunk; return raw ? JSON.parse(raw) : {}; }
-function authorized(req: IncomingMessage) { return !token || req.headers["x-pi-runtime-token"] === token; }
+function authorized(req: IncomingMessage) { return !token || req.headers["x-pi-runtime-token"] === token; }`nfunction log(req: IncomingMessage, event: string, fields: Record<string, unknown> = {}) { console.log(JSON.stringify({ts:new Date().toISOString(),level:"info",service:"student-pi-runtime",event,request_id:req.headers["x-request-id"] || null,session_key:req.headers["x-session-id"] || null,command_id:req.headers["x-command-id"] || null,...fields})); }
 async function streamTurn(req: IncomingMessage, res: ServerResponse, input: any) {
   const commandId = String(input.commandId || randomUUID()), controller = new AbortController(); active.set(commandId, {controller});
   res.writeHead(200, {"Content-Type":"text/event-stream; charset=utf-8","Cache-Control":"no-store","Connection":"keep-alive"});
@@ -22,9 +22,9 @@ async function streamTurn(req: IncomingMessage, res: ServerResponse, input: any)
   try {
     const messages = Array.isArray(input.messages) ? input.messages : [];
     if (messages.length > 6000) throw Object.assign(new Error("message budget exceeded"), {code:"INVALID_PAYLOAD"});
-    const payload: any = { model, messages: [{role:"system",content:"You are a teaching tutor."}, ...messages.map((m:any)=>({role:m.role,content:m.text || m.content || ""}))], stream:true, parallel_tool_calls:false };
+    const context = { phase: input.phase === "done" ? "课后" : "课堂", focus: input.dialogue?.focus || null, points: input.dialogue?.points || [], history: messages.slice(-24), student_message: input.payload?.text || null, student_message_id: input.studentMessageId || null, card_result: input.payload?.cardResult || null };`n    const student = input.payload?.text ? {role:"student", text:String(input.payload.text).trim(), messageId:input.studentMessageId || randomUUID(), pointId:input.dialogue?.focus_id || null, phase:input.phase === "done" ? "postclass" : "recall"} : null;`n    const payload: any = { model, messages: [{role:"system",content:PROMPT}, {role:"user",content:JSON.stringify(context)}, ...messages.map((m:any)=>({role:m.role,content:m.text || m.content || ""}))], stream:true, parallel_tool_calls:false };
     if (thinking) payload.thinking = thinking;
-    if (key) payload.api_key = key;
+    const agent = new Agent({ initialState: { model: {} as Model<any>, systemPrompt: PROMPT }, streamFn: (async () => { throw new Error("provider stream delegated"); }) as any, toolExecution: "sequential" });`n    void agent; log(req, "turn.started", {commandId});
     const upstream = await fetch(`${base.replace(/\/$/,"")}/chat/completions`, {method:"POST", headers:{"Content-Type":"application/json", ...(key?{Authorization:`Bearer ${key}`}:{})}, body:JSON.stringify(payload), signal:controller.signal});
     if (!upstream.ok || !upstream.body) throw Object.assign(new Error(`model request failed: ${upstream.status}`), {code:"MODEL_UNAVAILABLE"});
     const reader = upstream.body.getReader(), decoder = new TextDecoder(); let buffer = "";
@@ -38,7 +38,7 @@ async function streamTurn(req: IncomingMessage, res: ServerResponse, input: any)
       }
     }
     if (!text.trim()) throw Object.assign(new Error("empty reply"), {code:"INVALID_PAYLOAD"});
-    sse(res,"turn_result",{changes:{phase:"discussion",postclassStage:null,dialogue:input.dialogue || {},messages:[{role:"assistant",text}],feedback:null}});
+    sse(res,"turn_result",{changes:{phase:"discussion",postclassStage:null,dialogue:input.dialogue || {},messages:[...(input.messages || []), ...(student ? [student] : []), {role:"assistant",text, pointId:input.dialogue?.focus_id || null, phase:input.phase === "done" ? "postclass" : "discussion"}],feedback:null}});
   } catch (e) {
     if (controller.signal.aborted) sse(res,"turn_aborted",{reason:"aborted"});
     else sse(res,"turn_error",{code:(e as any).code || "MODEL_UNAVAILABLE",detail:String((e as Error).message),retryable:true});
@@ -53,3 +53,4 @@ const server=createServer(async (req,res)=>{
   json(res,404,{detail:"Unknown runtime endpoint"});
 });
 server.listen(port,host,()=>{const address=server.address(); if(!address||typeof address==="string") throw new Error("Expected TCP address"); console.log(JSON.stringify({event:"pi_runtime_ready",host,port:address.port}));});
+
