@@ -18,6 +18,8 @@ export function createLearningSession({ request = requestSession, storage = () =
   let session = null, catalog = [], selected = null, screen = "loading", platformUrl = "";
   let courseId = "", userId = "", courseKey = "demo", demo = false, busy = false, error = "", connectionError = "";
   let errorVersion;
+  let streamingReply = null;
+  let openingDiscussion = false;
   let epoch = 0, abort = new AbortController(), timer, refreshInFlight;
   let stableLesson, stableLessonKey;
   let current = project();
@@ -31,14 +33,16 @@ export function createLearningSession({ request = requestSession, storage = () =
     const lessonKey = JSON.stringify([lesson, session?.videoRevision]);
     if (lessonKey === stableLessonKey) lesson = stableLesson;
     else { stableLesson = lesson; stableLessonKey = lessonKey; }
-    return { ...(session || {}), userId, screen, courses, course, lesson, platformUrl, busy, error, connectionError,
+    return { ...(session || {}), userId, screen: openingDiscussion && streamingReply?.text ? "discussion" : screen,
+      courses, course, lesson, platformUrl, busy, error, connectionError, streamingReply,
       messages: session?.messages || [], postclassMessages: session?.postclassMessages || [],
       flowVersion: session?.flowVersion || "legacy_recall_v3",
       preparation: session?.preparation || "idle", allowedCommands: session?.allowedCommands || [] };
   }
   function emit() { current = project(); for (const listener of listeners) listener(current); }
   function stopTimer() { if (timer !== undefined) clearTimer(timer); timer = undefined; }
-  function cancel() { stopTimer(); abort.abort(); abort = new AbortController(); epoch++; refreshInFlight = null; }
+  function clearStream() { streamingReply = null; openingDiscussion = false; }
+  function cancel() { stopTimer(); abort.abort(); abort = new AbortController(); epoch++; refreshInFlight = null; clearStream(); }
   function ticket() { return { epoch, signal: abort.signal }; }
   function valid(t) { return t.epoch === epoch && !t.signal.aborted; }
   function schedule(delay = pollMs) {
@@ -79,10 +83,14 @@ export function createLearningSession({ request = requestSession, storage = () =
     try {
       const result = await work(t);
       if (!valid(t)) return current;
+      clearStream();
       if (result?.sessionId) adopt(result, t, { target });
+      busy = false;
+      emit();
       return current;
     } catch (failure) {
       if (!valid(t)) return current;
+      clearStream();
       if (failure.sessionView) adopt(failure.sessionView, t, { preserveScreen: true });
       if ([401, 403, 404].includes(failure.status)) { screen = "auth"; connectionError = ""; }
       error = failure.message; errorVersion = session?.stateVersion; emit();
@@ -181,6 +189,22 @@ export function createLearningSession({ request = requestSession, storage = () =
         && screen === "postclass") target = "postclass";
     const exitScope = { lessonId: session.lessonId, generation: session.contentGeneration || 0 };
     return operate(async t => {
+      if (type === "start_discussion" || (["submit_answer", "postclass_answer"].includes(type) && !action.cardId)) {
+        openingDiscussion = type === "start_discussion";
+        return client.dispatch(sid, type, openingDiscussion ? {} : { text: action.text }, {
+          signal: t.signal,
+          onStreamEvent({ event, data }) {
+            if (!valid(t)) return;
+            if (event === "accepted") {
+              const { commandId, stateVersion, debugEnabled } = data;
+              streamingReply = { commandId, stateVersion, debugEnabled, text: "" };
+            } else if (event === "text_delta" && streamingReply) {
+              streamingReply = { ...streamingReply, text: streamingReply.text + data.delta };
+            } else return;
+            emit();
+          },
+        });
+      }
       if (type === "replay") {
         let playable = current.lesson;
         if (action.refresh || !playable?.playerUrl) {
@@ -218,8 +242,6 @@ export function createLearningSession({ request = requestSession, storage = () =
       }
       else if (["submit_answer", "postclass_answer"].includes(type) && action.cardId) result = await client.dispatch(
         sid, type, { text: "提交题卡作答", cardId: action.cardId, answers: action.answers }, { signal: t.signal });
-      else if (["submit_answer", "postclass_answer"].includes(type)) result = await api(t,
-        `/session/${sid}/${type === "submit_answer" ? "message" : "postclass/message"}`, "POST", { text: action.text });
       else if (["request_help", "ask_question", "pause", "resume_activity"].includes(type)) result = await client.dispatch(
         sid, type, ["request_help", "ask_question"].includes(type) ? { text: action.text } : {}, { signal: t.signal });
       else if (routes[type]) result = await api(t, `/session/${sid}/${routes[type]}`, "POST",

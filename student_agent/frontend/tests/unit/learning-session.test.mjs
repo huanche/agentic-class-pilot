@@ -48,6 +48,32 @@ function fixture(t, { handler, state = {}, stored = new Map(), commandOptions = 
     start: async () => { await controller.initialize({ url: "https://app.test/app/" }); await controller.loadLesson(courses[0].lessons[0]); } };
 }
 
+test("opening discussion publishes the streamed draft before adopting the saved conversation", async t => {
+  const gate = deferred();
+  const f = fixture(t, { state: { phase: "video", allowedCommands: ["start_discussion"] },
+    handler: async ({ path, body, options, server }) => {
+      if (!path.endsWith("/commands/stream")) return;
+      const { commandId } = body;
+      options.onStreamEvent({ event: "accepted", data: { commandId, stateVersion: 6, debugEnabled: false } });
+      options.onStreamEvent({ event: "text_delta", data: { commandId, delta: "**开场" } });
+      await gate.promise;
+      return { event: "completed", data: { commandId, appliedStateVersion: 7,
+        sessionView: { ...server, phase: "discussion", stateVersion: 7,
+          messages: [{ role: "assistant", text: "**开场白**" }] } } };
+    } });
+  await f.start();
+  const opening = f.controller.dispatch({ type: "start_discussion" });
+  assert.deepEqual(f.controller.getView().streamingReply, {
+    commandId: "cmd-1", stateVersion: 6, debugEnabled: false, text: "**开场",
+  });
+  assert.equal(f.controller.getView().screen, "discussion");
+  gate.resolve();
+  const view = await opening;
+  assert.equal(view.streamingReply, null);
+  assert.equal(view.messages[0].text, "**开场白**");
+  assert.equal(view.busy, false);
+});
+
 test("one Interface loads authenticated history and submits structured help with the current task", async t => {
   const f = fixture(t); await f.start();
   await f.controller.dispatch({ type: "request_help", text: "请给提示" });

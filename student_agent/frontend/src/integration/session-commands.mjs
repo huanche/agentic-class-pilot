@@ -86,11 +86,38 @@ export function createLearningClient({ request, storage = () => globalThis.local
           check();
           receipt = await request(`/session/${sid}/commands`, "POST", { ...command }, options);
         }
+      } else if (accepted && options.recover) {
+        receipt = await commandStatus(sid, command.commandId, options);
+      } else if ((!receipt || receipt.status === "failed") && options.onStreamEvent
+          && (command.type === "start_discussion" || (["submit_answer", "postclass_answer"].includes(command.type)
+            && !command.payload.cardId))) {
+        const terminal = await request(`/session/${sid}/commands/stream`, "POST", command, {
+          ...options,
+          onStreamEvent(frame) {
+            if (frame.data.commandId === command.commandId) options.onStreamEvent(frame);
+          },
+        });
+        check();
+        const { event, data } = terminal;
+        if (data.commandId !== command.commandId) throw new Error("回复与当前命令不匹配，请刷新后重试");
+        receipt = event === "completed"
+          ? { commandId: data.commandId, status: "completed", sessionView: data.sessionView }
+          : { ...data, status: data.status || event };
+        if (event === "error") {
+          const error = new Error(data.detail || "导师回复失败，请重试");
+          error.code = data.code;
+          error.retryable = data.retryable;
+          const previous = views.get(sid);
+          error.sessionView = observe(data.sessionView || { ...previous, stateVersion: data.stateVersion });
+          if (!data.retryable && read(sid)?.commandId === command.commandId) save(sid, null);
+          throw error;
+        }
       } else if (!receipt || receipt.status === "failed") {
         receipt = await request(`/session/${sid}/commands`, "POST", { ...command }, options);
       }
     } catch (error) {
       if (!error.commandResult) {
+        if (error.sessionView) throw error;
         if (["VERSION_CONFLICT", "CONTENT_CHANGED", "TASK_CHANGED", "COMMAND_CANCELLED", "SESSION_RESET"].includes(error.code)) {
           save(sid, null);
           // Refresh the authoritative task; never replay the old answer against a new task.
@@ -164,7 +191,7 @@ export function createLearningClient({ request, storage = () => globalThis.local
       const loaded = observe(incoming);
       const submission = loaded?.pendingSubmission;
       if (submission && ["pending", "processing"].includes(submission.status) && userId) {
-        try { return await submit(loaded.sessionId, read(loaded.sessionId), options); }
+        try { return await submit(loaded.sessionId, read(loaded.sessionId), { ...options, recover: true }); }
         catch (error) { if ([401, 403].includes(error.status)) throw error; return error.sessionView || loaded; }
       }
       const saved = loaded?.sessionId && read(loaded.sessionId);
