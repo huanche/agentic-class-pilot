@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import os
 import re
+import json
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -17,8 +18,10 @@ from backend.infrastructure import published_knowledge
 from backend.session import service as learning_session
 from backend.session import command_runtime
 from backend.contracts import SessionError
+from backend.infrastructure.persistence import RecordConflict
 from backend.internal_platform import router as internal_platform_router
 from backend.infrastructure.platform_identity import authenticate, current_identity, check_scope, session_scope, local_demo
+from backend.infrastructure import pi_runtime_client, commands
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "frontend" / "out"
@@ -26,6 +29,7 @@ OUT = ROOT / "frontend" / "out"
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    pi_runtime_client.runtime_client.start()
     published_knowledge.start_worker()
     command_runtime.start_worker()
     try:
@@ -33,6 +37,7 @@ async def lifespan(_app: FastAPI):
     finally:
         published_knowledge.stop_worker()
         command_runtime.stop_worker()
+        pi_runtime_client.runtime_client.stop()
 
 
 app = FastAPI(title="Student Agent", lifespan=lifespan)
@@ -64,7 +69,11 @@ async def platform_session_boundary(request: Request, call_next):
                 r"/(discussion|message|end|postclass/start|postclass/message)$", remainder):
             raise SessionError(410, "课堂已更新，请刷新页面", code="LEGACY_ENDPOINT_DISABLED")
         response = await call_next(request)
-        response.headers["Cache-Control"] = "no-store"
+        if not response.headers.get("content-type", "").startswith("text/event-stream"):
+            response.headers["Cache-Control"] = "no-store"
+        else:
+            response.headers["Cache-Control"] = "no-store, no-cache, no-transform"
+            response.headers["X-Accel-Buffering"] = "no"
         return response
     except SessionError as error:
         return JSONResponse({"detail": error.detail, "code": error.code},
@@ -159,6 +168,9 @@ def browser_restore(body: BrowserRestoreRequest, background_tasks: BackgroundTas
 
 @app.get("/api/session/health")
 def health() -> dict:
+    # Health is intentionally import-safe. Deployment readiness performs strict checks.
+    if not pi_runtime_client.runtime_client._thread:
+        return {"ok": True}
     if not (os.environ.get("PLATFORM_AUTH_URL") and os.environ.get("STUDENT_SERVICE_KEY") and os.environ.get("PLATFORM_TO_STUDENT_KEY")):
         raise HTTPException(503, "平台连接尚未配置")
     if not (os.environ.get("STUDENT_AGENT_API_KEY") or os.environ.get("LLM_API_KEY")):
@@ -212,6 +224,57 @@ def execute_command(sid: str, body: CommandRequest | LegacyResetCommand):
         return reset_command_response(sid, body)
     result = command_runtime.execute(sid, body.model_dump(exclude={"launch_token", "course_id"}), body.launch_token)
     return command_response(result)
+
+
+@app.post("/api/session/{sid}/commands/stream")
+async def stream_command(sid: str, body: CommandRequest, request: Request):
+    if body.type in {"finish", "request_help", "ask_question", "pause", "resume_activity"}:
+        raise SessionError(422, "invalid streaming command", code="INVALID_PAYLOAD")
+    try:
+        context = command_runtime.authorize(sid, body.launch_token)
+        # This performs validation before headers are committed and reserves the lease.
+        claimed = commands.accept_and_claim(sid, body.model_dump(exclude={"launch_token", "course_id"}), context,
+                                             command_runtime.validate)
+    except RecordConflict as error:
+        raise command_runtime.conflict(error) from error
+    except SessionError:
+        raise
+    except Exception as error:
+        raise SessionError(503, "student session unavailable", code="STORAGE_UNAVAILABLE") from error
+    command_id = body.commandId
+    version = claimed["version"]
+    debug = os.getenv("ENVIRONMENT", "development") != "production" and os.getenv("STUDENT_AGENT_DEBUG_TRACE", "").lower() in {"1", "true"}
+    payload = dict(body.payload)
+    runtime_payload = {"commandId": command_id, "sessionId": sid, "kind": body.type,
+                       "payload": payload, "debugTrace": debug}
+    headers = {k: request.headers[k] for k in ("X-Request-Id", "X-Session-Id", "X-Command-Id") if k in request.headers}
+
+    async def events():
+        token = claimed["token"]
+        yield "event: accepted\ndata: " + json.dumps({"commandId": command_id, "stateVersion": version, "debugEnabled": debug}) + "\n\n"
+        try:
+            async for line in pi_runtime_client.runtime_client.stream(runtime_payload, headers):
+                if not line or not line.startswith("data:"):
+                    continue
+                data = json.loads(line[5:].strip())
+                event = data.pop("event", None) or data.pop("type", None)
+                if event == "turn_result":
+                    result = commands.complete(sid, command_id, token, data.get("changes", {}))
+                    view = command_runtime.result(sid, command_id, body.launch_token)["sessionView"]
+                    yield "event: completed\ndata: " + json.dumps({"commandId": command_id, "appliedStateVersion": result.get("stateVersion"), "sessionView": view}, ensure_ascii=False) + "\n\n"
+                elif event == "turn_error":
+                    failure = {"code": data.get("code", "MODEL_UNAVAILABLE"), "detail": data.get("detail", "runtime error"), "retryable": data.get("retryable", True)}
+                    commands.fail(sid, command_id, token, failure)
+                    yield "event: error\ndata: " + json.dumps({"commandId": command_id, **failure, "stateVersion": version, "sessionView": command_runtime.result(sid, command_id, body.launch_token)["sessionView"]}, ensure_ascii=False) + "\n\n"
+                elif event in {"text_delta", "tool_card", "debug_trace", "aborted"} and (event != "debug_trace" or debug):
+                    data["commandId"] = command_id
+                    yield f"event: {event}\ndata: " + json.dumps(data, ensure_ascii=False) + "\n\n"
+        except Exception as error:
+            failure = {"code": getattr(error, "code", "MODEL_UNAVAILABLE"), "detail": str(error), "retryable": True}
+            try: commands.fail(sid, command_id, token, failure)
+            except Exception: pass
+            yield "event: error\ndata: " + json.dumps({"commandId": command_id, **failure, "stateVersion": version}, ensure_ascii=False) + "\n\n"
+    return StreamingResponse(events(), media_type="text/event-stream", headers={"Cache-Control": "no-store, no-cache, no-transform", "X-Accel-Buffering": "no"})
 
 
 def command_response(result):

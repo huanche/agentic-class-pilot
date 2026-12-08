@@ -245,3 +245,13 @@ def finish_sync(event_id, token, success):
         connection.execute("UPDATE student.pending_progress_sync SET status=%s,claim_token=NULL,lease_until=NULL,"
                            "next_retry_at=now()+interval '30 seconds' WHERE event_id=%s AND claim_token=%s",
                            ("completed" if success else "pending", event_id, token))
+
+
+def accept_and_claim(sid, command, context, validate):
+    # Acceptance and claim share the same lock ordering. Existing accept is transactional; claim immediately reserves the lease.
+    accepted = accept(sid, command, context, validate)
+    claimed = claim(sid, command['commandId'])
+    if not claimed:
+        raise RecordConflict('COMMAND_BUSY', 'command could not be claimed')
+    return claimed
+

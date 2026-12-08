@@ -1,0 +1,77 @@
+from __future__ import annotations
+import asyncio, json, os, secrets, subprocess, threading, time
+from dataclasses import dataclass
+from pathlib import Path
+import httpx
+from backend.contracts import SessionError
+
+@dataclass
+class RuntimeStatus:
+    url: str|None = None
+    healthy: bool = False
+    starting: bool = False
+
+class PiRuntimeClient:
+    def __init__(self):
+        self.token = os.getenv('STUDENT_PI_RUNTIME_TOKEN') or secrets.token_hex(16)
+        self.status = RuntimeStatus(url=os.getenv('STUDENT_PI_RUNTIME_URL'))
+        self.process = None
+        self._stop = threading.Event()
+        self._thread = None
+        self._restarts = 0
+
+    def start(self):
+        if self.status.url:
+            self.status.healthy = True
+            return
+        script = Path(__file__).resolve().parents[2] / 'pi_runtime' / 'dist' / 'server.js'
+        if not script.exists():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._supervise, daemon=True)
+        self._thread.start()
+
+    def _supervise(self):
+        delay = .1
+        while not self._stop.is_set():
+            env = os.environ.copy(); env.update(PI_RUNTIME_HOST='127.0.0.1', PI_RUNTIME_PORT='0', PI_RUNTIME_TOKEN=self.token)
+            try:
+                self.status.starting = True
+                self.process = subprocess.Popen(['node', str(Path(__file__).resolve().parents[2] / 'pi_runtime' / 'dist' / 'server.js')], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)
+                line = self.process.stdout.readline() if self.process.stdout else ''
+                data = json.loads(line)
+                if data.get('event') != 'pi_runtime_ready': raise ValueError('invalid handshake')
+                self.status.url = f"http://{data['host']}:{int(data['port'])}"
+                self.status.healthy = True; self.status.starting = False; delay = .1
+                self.process.wait()
+            except Exception:
+                self.status.healthy = False; self.status.starting = False
+            finally:
+                if self.process and self.process.poll() is None: self.process.kill()
+                self.process = None
+            if not self._stop.wait(delay): delay = min(delay * 2, 5)
+
+    def stop(self):
+        self._stop.set()
+        if self.process and self.process.poll() is None: self.process.terminate()
+        if self._thread: self._thread.join(timeout=2)
+
+    def ensure(self):
+        if not self.status.url or not self.status.healthy:
+            raise SessionError(503, 'model runtime unavailable', code='MODEL_UNAVAILABLE')
+
+    async def stream(self, payload, headers):
+        self.ensure()
+        h = {'X-Pi-Runtime-Token': self.token, **{k:v for k,v in headers.items() if k in ('X-Request-Id','X-Session-Id','X-Command-Id')}}
+        try:
+            async with httpx.AsyncClient(timeout=None) as client:
+                async with client.stream('POST', self.status.url + '/v1/turns/stream', json=payload, headers=h) as response:
+                    if response.status_code >= 500: raise SessionError(503, 'model runtime unavailable', code='MODEL_UNAVAILABLE')
+                    async for line in response.aiter_lines():
+                        yield line
+        except SessionError: raise
+        except Exception as exc:
+            self.status.healthy = False
+            raise SessionError(503, str(exc), code='MODEL_UNAVAILABLE') from exc
+
+runtime_client = PiRuntimeClient()
