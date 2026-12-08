@@ -1,7 +1,7 @@
 ﻿import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
 import { Agent } from "@earendil-works/pi-agent-core";
-import type { Model } from "@earendil-works/pi-ai";
+import type { Model } from "@earendil-works/pi-ai";`nimport { streamSimple } from "@earendil-works/pi-ai/compat";
 
 type Active = { controller: AbortController };
 const active = new Map<string, Active>();
@@ -60,6 +60,8 @@ const server=createServer(async (req,res)=>{
   json(res,404,{detail:"Unknown runtime endpoint"});
 });
 server.listen(port,host,()=>{const address=server.address(); if(!address||typeof address==="string") throw new Error("Expected TCP address"); console.log(JSON.stringify({event:"pi_runtime_ready",host,port:address.port}));});
+
+
 
 
 
