@@ -16,14 +16,6 @@ test("pilot uses server tasks, evidence feedback and the original conversation s
   });
   await page.route("**/api/session/**", async route => {
     const path = new URL(route.request().url()).pathname;
-    if (path.endsWith("/commands/stream")) {
-      const command = route.request().postDataJSON();
-      if (typeof commands !== "undefined") commands.push(command);
-      const streamView = typeof current !== "undefined" ? current : typeof view !== "undefined" ? view : typeof saved !== "undefined" ? saved : { sessionId: "s", stateVersion: 1, phase: "discussion", messages: [] };
-      const delta = command.payload?.text ? `**${command.payload.text}**\n\n- ????` : "**????**\n\n```js\nconst ready = true;\n```";
-      const body = `event: accepted\ndata: ${JSON.stringify({ commandId: command.commandId, stateVersion: streamView.stateVersion || 1, debugEnabled: false })}\n\nevent: text_delta\ndata: ${JSON.stringify({ commandId: command.commandId, delta })}\n\nevent: completed\ndata: ${JSON.stringify({ commandId: command.commandId, appliedStateVersion: (streamView.stateVersion || 1) + 1, sessionView: { ...streamView, stateVersion: (streamView.stateVersion || 1) + 1 } })}\n\n`;
-      return route.fulfill({ status: 200, contentType: "text/event-stream", body });
-    }
     if (path === "/api/session/presence") {
       expect(route.request().method()).toBe("POST");
       expect(route.request().headers()["x-csrf-token"]).toBeTruthy();

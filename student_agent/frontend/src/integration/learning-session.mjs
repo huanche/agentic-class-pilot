@@ -191,7 +191,9 @@ export function createLearningSession({ request = requestSession, storage = () =
     return operate(async t => {
       if (type === "start_discussion" || (["submit_answer", "postclass_answer"].includes(type) && !action.cardId)) {
         openingDiscussion = type === "start_discussion";
-        return client.dispatch(sid, type, openingDiscussion ? {} : { text: action.text }, {
+        const payload = openingDiscussion ? {} : { text: action.text,
+          ...(session.currentTaskId ? { taskId: session.currentTaskId } : {}) };
+        return client.dispatch(sid, type, payload, {
           signal: t.signal,
           onStreamEvent({ event, data }) {
             if (!valid(t)) return;

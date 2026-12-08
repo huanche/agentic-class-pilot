@@ -12,7 +12,7 @@ export async function requestSession(path, method = "GET", body, { signal, onStr
     if (stream && !signal?.aborted) return requestSession(path.replace("/commands/stream", "/commands"), method, body, { signal });
     throw error;
   }
-  if (stream && !response.ok)
+  if (stream && !response.ok && response.status === 404)
     return requestSession(path.replace("/commands/stream", "/commands"), method, body, { signal });
   if (stream && response.ok) {
     if (!response.body) throw new Error("流式响应不可用，请刷新后重试");

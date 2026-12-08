@@ -471,7 +471,7 @@ export default function StudentApp() {
           <div className="chat conversation-log" role="log" aria-label="历史课堂与课后对话">
             {historyItems.map(item => item.kind === "message" ? <div className={`msg msg--${item.message.role === "student" ? "me" : "ai"}`} key={item.key}>
               {item.message.role !== "student" && <div className="msg__avatar">AI</div>}
-              <div className="msg__bubble"><span className="msg__stage">{String(item.message.phase || "").startsWith("postclass-") ? "课后对话" : STAGE_TITLES[item.message.phase] || "课堂对话"}</span><SafeMarkdown>{item.message.role === "student" ? item.message.text : item.message.text}</SafeMarkdown></div>
+              <div className="msg__bubble"><span className="msg__stage">{String(item.message.phase || "").startsWith("postclass-") ? "课后对话" : STAGE_TITLES[item.message.phase] || "课堂对话"}</span>{item.message.role === "student" ? item.message.text : <SafeMarkdown>{item.message.text}</SafeMarkdown>}</div>
             </div> : <div className="msg msg--ai" key={item.key}>
               <div className="msg__avatar">AI</div>
               <div className="msg__bubble question-group__bubble"><QuestionGroup group={item.group} busy onSubmit={() => {}} /></div>
