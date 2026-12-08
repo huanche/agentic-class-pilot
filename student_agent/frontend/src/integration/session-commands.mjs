@@ -86,8 +86,6 @@ export function createLearningClient({ request, storage = () => globalThis.local
           check();
           receipt = await request(`/session/${sid}/commands`, "POST", { ...command }, options);
         }
-      } else if (accepted && options.recover) {
-        receipt = await commandStatus(sid, command.commandId, options);
       } else if ((!receipt || receipt.status === "failed") && options.onStreamEvent
           && (command.type === "start_discussion" || (["submit_answer", "postclass_answer"].includes(command.type)
             && !command.payload.cardId))) {
@@ -98,6 +96,14 @@ export function createLearningClient({ request, storage = () => globalThis.local
           },
         });
         check();
+        if (terminal?.sessionView && terminal.status) {
+          receipt = terminal;
+          // Compatibility fallback for hosts that only implement the JSON command route.
+          if (receipt.status === "completed") {
+            if (read(sid)?.commandId === command.commandId) save(sid, null);
+            return observe(receipt.sessionView);
+          }
+        } else {
         const { event, data } = terminal;
         if (data.commandId !== command.commandId) throw new Error("回复与当前命令不匹配，请刷新后重试");
         receipt = event === "completed"
@@ -111,6 +117,7 @@ export function createLearningClient({ request, storage = () => globalThis.local
           error.sessionView = observe(data.sessionView || { ...previous, stateVersion: data.stateVersion });
           if (!data.retryable && read(sid)?.commandId === command.commandId) save(sid, null);
           throw error;
+        }
         }
       } else if (!receipt || receipt.status === "failed") {
         receipt = await request(`/session/${sid}/commands`, "POST", { ...command }, options);

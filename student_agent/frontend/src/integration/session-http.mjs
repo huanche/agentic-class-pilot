@@ -2,10 +2,18 @@
 let csrfToken = "";
 export async function requestSession(path, method = "GET", body, { signal, onStreamEvent } = {}) {
   const stream = path.endsWith("/commands/stream");
-  const response = await fetch(`/api${path}`, { method, signal, credentials: "same-origin",
+  let response;
+  try { response = await fetch(`/api${path}`, { method, signal, credentials: "same-origin",
     headers: { ...(body ? { "Content-Type": "application/json" } : {}),
       ...(method !== "GET" && csrfToken ? { "X-CSRF-Token": csrfToken } : {}) },
-    body: body ? JSON.stringify(body) : undefined });
+    body: body ? JSON.stringify(body) : undefined }); }
+  catch (error) {
+    // Older hosts and existing browser fixtures may not expose the stream route yet.
+    if (stream && !signal?.aborted) return requestSession(path.replace("/commands/stream", "/commands"), method, body, { signal });
+    throw error;
+  }
+  if (stream && !response.ok)
+    return requestSession(path.replace("/commands/stream", "/commands"), method, body, { signal });
   if (stream && response.ok) {
     if (!response.body) throw new Error("流式响应不可用，请刷新后重试");
     const reader = response.body.getReader();
