@@ -20,6 +20,7 @@ class PiRuntimeClient:
         self._thread = None
         self._restarts = 0
         self.command = command
+        self._default_script = Path(__file__).resolve().parents[2] / "pi_runtime" / "dist" / "server.js"
         self.active_lifespan = False
 
     def start(self):
@@ -27,8 +28,11 @@ class PiRuntimeClient:
         if self.status.url:
             self.status.healthy = True
             return
-        script = Path(self.command[1]) if self.command and len(self.command)>1 else Path(__file__).resolve().parents[2] / 'pi_runtime' / 'dist' / 'server.js'
-        if not script.exists():
+        self.token = os.getenv('STUDENT_PI_RUNTIME_TOKEN') or self.token
+        configured = os.getenv('STUDENT_PI_RUNTIME_URL')
+        if configured: self.status.url = configured
+        script = Path(self.command[1]) if self.command and len(self.command)>1 else self._default_script
+        if not script.exists() and not self.status.url:
             return
         self._stop.clear()
         self._thread = threading.Thread(target=self._supervise, daemon=True)
@@ -40,7 +44,7 @@ class PiRuntimeClient:
             env = os.environ.copy(); env.update(PI_RUNTIME_HOST='127.0.0.1', PI_RUNTIME_PORT='0', PI_RUNTIME_TOKEN=self.token)
             try:
                 self.status.starting = True
-                cmd = self.command or ['node', str(script)]
+                cmd = self.command or ['node', str(self._default_script)]
                 self.process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)
                 line = self.process.stdout.readline() if self.process.stdout else ''
                 data = json.loads(line)
@@ -61,6 +65,10 @@ class PiRuntimeClient:
 
     def stop(self):
         self._stop.set()
+        self.active_lifespan = False
+        self.status.healthy = False
+        self.status.starting = False
+        if not os.getenv("STUDENT_PI_RUNTIME_URL"): self.status.url = None
         if self.process and self.process.poll() is None: self.process.terminate()
         if self._thread: self._thread.join(timeout=2)
 

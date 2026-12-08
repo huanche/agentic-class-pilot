@@ -173,7 +173,7 @@ def health() -> dict:
         raise HTTPException(503, "model runtime unavailable")
     if not (os.environ.get("PLATFORM_AUTH_URL") and os.environ.get("STUDENT_SERVICE_KEY") and os.environ.get("PLATFORM_TO_STUDENT_KEY")):
         raise HTTPException(503, "平台连接尚未配置")
-    if not (os.environ.get("STUDENT_AGENT_API_KEY") or os.environ.get("LLM_API_KEY")):
+    if not (os.environ.get("STUDENT_AGENT_API_KEY") or os.environ.get("LLM_API_KEY") or os.environ.get("AGENT_LLM_API_KEY")):
         raise HTTPException(503, "课堂导师模型尚未配置")
     if not (os.environ.get("STUDENT_DATABASE_URL") or os.environ.get("DATABASE_URL")):
         raise HTTPException(503, "学习数据库尚未配置")
@@ -183,6 +183,8 @@ def health() -> dict:
 @app.get("/api/session/ready")
 def ready() -> dict:
     from backend.infrastructure.release_check import check, ReleaseCheckError
+    if pi_runtime_client.runtime_client.active_lifespan and not pi_runtime_client.runtime_client.is_healthy():
+        raise HTTPException(503, "model_runtime_unavailable")
     try:
         return check()
     except ReleaseCheckError as error:
@@ -249,10 +251,17 @@ async def stream_command(sid: str, body: CommandRequest, request: Request):
     base = claimed["base"]
     runtime_payload = {"commandId": command_id, "sessionId": sid, "kind": body.type,
                        "phase": base.get("phase"), "postclassStage": base.get("postclassStage"), "dialogue": base.get("dialogue"), "messages": base.get("messages", []), "studentMessageId": claimed.get("studentMessageId"), "payload": payload, "debugTrace": debug}
-    headers = {k: request.headers[k] for k in ("X-Request-Id", "X-Session-Id", "X-Command-Id") if k in request.headers}
+    headers = {"X-Session-Id": sid, "X-Command-Id": command_id, "X-Request-Id": request.headers.get("X-Request-Id") or str(__import__("uuid").uuid4())}
 
     async def events():
         token = claimed["token"]
+        import asyncio
+        heartbeat_interval = float(os.getenv("STUDENT_COMMAND_LEASE_HEARTBEAT_SECONDS", "30"))
+        async def heartbeat():
+            while True:
+                await asyncio.sleep(heartbeat_interval)
+                await asyncio.to_thread(commands.renew, sid, command_id, token)
+        heartbeat_task = asyncio.create_task(heartbeat())
         yield "event: accepted\ndata: " + json.dumps({"commandId": command_id, "stateVersion": version, "debugEnabled": debug}) + "\n\n"
         try:
             current_event = None
@@ -281,6 +290,8 @@ async def stream_command(sid: str, body: CommandRequest, request: Request):
             try: commands.fail(sid, command_id, token, failure)
             except Exception: pass
             yield "event: error\ndata: " + json.dumps({"commandId": command_id, **failure, "stateVersion": version}, ensure_ascii=False) + "\n\n"
+        finally:
+            heartbeat_task.cancel()
     return StreamingResponse(events(), media_type="text/event-stream", headers={"Cache-Control": "no-store, no-cache, no-transform", "X-Accel-Buffering": "no"})
 
 

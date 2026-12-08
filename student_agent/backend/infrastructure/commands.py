@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import secrets
+from contextlib import nullcontext
 
 from backend.infrastructure import database
 from backend.infrastructure import persistence
@@ -52,9 +53,9 @@ def check_access(record, context):
         raise RecordConflict("CONTENT_CHANGED", "课时发布信息已变化，请从课时列表重新进入")
 
 
-def accept(sid, command, context, validate):
+def accept(sid, command, context, validate, _connection=None):
     digest = hashlib.sha256(_json(command).encode()).hexdigest()
-    with database._db() as connection:
+    with (nullcontext(_connection) if _connection is not None else database._db()) as connection:
         record = persistence.lock_record(connection, sid)
         check_access(record, context)
         existing = _command(connection, sid, command["commandId"])
@@ -118,8 +119,8 @@ def accept(sid, command, context, validate):
         return _command(connection, sid, command["commandId"])
 
 
-def claim(sid, command_id):
-    with database._db() as connection:
+def claim(sid, command_id, _connection=None):
+    with (nullcontext(_connection) if _connection is not None else database._db()) as connection:
         record = persistence.lock_record(connection, sid)
         command = _command(connection, sid, command_id)
         if not command or command["status"] not in {"pending", "processing"}:
@@ -248,10 +249,11 @@ def finish_sync(event_id, token, success):
 
 
 def accept_and_claim(sid, command, context, validate):
-    # Acceptance and claim share the same lock ordering. Existing accept is transactional; claim immediately reserves the lease.
-    accepted = accept(sid, command, context, validate)
-    claimed = claim(sid, command['commandId'])
-    if not claimed:
-        raise RecordConflict('COMMAND_BUSY', 'command could not be claimed')
-    return claimed
+    # Keep acceptance and lease reservation in one transaction so recovery cannot observe pending.
+    with database._db() as connection:
+        accept(sid, command, context, validate, _connection=connection)
+        claimed = claim(sid, command["commandId"], _connection=connection)
+        if not claimed:
+            raise RecordConflict("COMMAND_BUSY", "command could not be claimed")
+        return claimed
 
