@@ -1,6 +1,7 @@
 """Explicit Cookie BFF routes. Mounted at /api/session, outside /api/v1."""
 import re
 import uuid
+import httpx
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request
@@ -151,10 +152,12 @@ async def stream_command(sid: str, request: Request, user: Identity):
                                             course_id, body, request_id=request_id)
     if upstream.status_code != 200:
         try:
+            await upstream.aread()
             data = upstream.json()
-        except ValueError:
+        except (httpx.HTTPError, ValueError):
             data = {"detail": "课程服务暂不可用"}
-        await upstream.aclose()
+        finally:
+            await upstream.aclose()
         return result(upstream.status_code, data if isinstance(data, dict) else {}, request_id)
 
     async def chunks():
@@ -174,10 +177,10 @@ async def stream_command(sid: str, request: Request, user: Identity):
 async def abort_command(sid: str, command_id: str, request: Request, user: Identity):
     from starlette.concurrency import run_in_threadpool
     try:
-        body = await request.json()
+        body = await request.json() if await request.body() else {}
     except (ValueError, UnicodeError) as error:
         raise reject(422, "INVALID_PAYLOAD", "请求参数无效") from error
-    if body != {}:
+    if not isinstance(body, dict) or body != {}:
         raise reject(422, "INVALID_PAYLOAD", "请求参数无效")
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", sid) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", command_id):
         raise reject(404, "LEARNING_RECORD_NOT_FOUND", "学习记录不存在")
