@@ -12,6 +12,7 @@ from app.services.browser_learning_auth import BrowserStudent, reject
 from app.services.course_access import get_student_course
 
 _client: httpx.AsyncClient | None = None
+_stream_client: httpx.AsyncClient | None = None
 # Keep redirects and proxy environment disabled for internal traffic.
 
 
@@ -20,6 +21,36 @@ async def close_client() -> None:
     if _client:
         client, _client = _client, None
         await client.aclose()
+    global _stream_client
+    if _stream_client:
+        client, _stream_client = _stream_client, None
+        await client.aclose()
+
+
+async def student_stream(method: str, path: str, identity: BrowserStudent,
+                         course_id: str = "", body: dict | None = None,
+                         *, command: bool = True, request_id: str = "") -> httpx.Response:
+    """Open an upstream SSE response with a pool isolated from short requests."""
+    global _stream_client
+    if not settings.PLATFORM_TO_STUDENT_KEY:
+        raise reject(503, "UPSTREAM_UNAVAILABLE", "课程内部连接尚未配置")
+    if _stream_client is None:
+        _stream_client = httpx.AsyncClient(
+            base_url=settings.STUDENT_URL.rstrip("/"), trust_env=False,
+            follow_redirects=False, limits=httpx.Limits(max_connections=100, max_keepalive_connections=50),
+            timeout=httpx.Timeout(settings.STUDENT_COMMAND_TIMEOUT_SECONDS, connect=3.0, pool=3.0),
+        )
+    headers = {"X-Platform-Learning-Key": settings.PLATFORM_TO_STUDENT_KEY,
+               "X-Platform-User-Id": str(identity.user_id),
+               "X-Platform-Course-Id": course_id,
+               "X-Platform-Protocol": "platform-cookie-v1", "X-Request-Id": request_id}
+    try:
+        request = _stream_client.build_request(method, path, json=body, headers=headers)
+        return await _stream_client.send(request, stream=True)
+    except httpx.TimeoutException as error:
+        raise reject(504, "COMMAND_RESULT_UNKNOWN", "请求超时，请查询原提交结果") from error
+    except httpx.HTTPError as error:
+        raise reject(503, "UPSTREAM_UNAVAILABLE", "课程服务暂不可用，请稍后重试") from error
 
 
 async def student_request(method: str, path: str, identity: BrowserStudent,

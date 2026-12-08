@@ -4,7 +4,7 @@ import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
@@ -122,6 +122,76 @@ async def retired_restore(_user: Identity):
 async def session_request(sid: str, request: Request, user: Identity):
     # Identifiers are bounded to one path component by FastAPI's route matcher.
     return await forward(request, user, sid)
+
+
+@router.post("/{sid}/commands/stream", name="stream_command")
+async def stream_command(sid: str, request: Request, user: Identity):
+    """Validate the browser request before opening the long-lived SSE upstream."""
+    from starlette.concurrency import run_in_threadpool
+    try:
+        body = await request.json()
+    except (ValueError, UnicodeError) as error:
+        raise reject(422, "INVALID_PAYLOAD", "请求参数无效") from error
+    if not isinstance(body, dict):
+        raise reject(422, "INVALID_PAYLOAD", "请求参数无效")
+    if "launch_token" in body or any(key in body for key in ("userId", "user_id", "role", "isAdmin")):
+        raise reject(422 if "launch_token" not in body else 426,
+                     "INVALID_PAYLOAD" if "launch_token" not in body else "CLIENT_RELOAD_REQUIRED",
+                     "请求参数无效" if "launch_token" not in body else "课堂已更新，请刷新页面")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", sid):
+        raise reject(404, "LEARNING_RECORD_NOT_FOUND", "学习记录不存在")
+    request_id = uuid.uuid4().hex
+    status, scope = await gateway.student_request("GET",
+        f"/api/internal/platform/sessions/{sid}/scope", user, request_id=request_id)
+    if status != 200:
+        return result(status, scope, request_id)
+    course_id = str(scope.get("courseId") or "")
+    await run_in_threadpool(gateway.course_access, user, course_id)
+    upstream = await gateway.student_stream("POST", f"/api/session/{sid}/commands/stream", user,
+                                            course_id, body, request_id=request_id)
+    if upstream.status_code != 200:
+        try:
+            data = upstream.json()
+        except ValueError:
+            data = {"detail": "课程服务暂不可用"}
+        await upstream.aclose()
+        return result(upstream.status_code, data if isinstance(data, dict) else {}, request_id)
+
+    async def chunks():
+        try:
+            async for chunk in upstream.aiter_bytes():
+                if chunk:
+                    yield chunk
+        finally:
+            await upstream.aclose()
+
+    return StreamingResponse(chunks(), media_type="text/event-stream",
+        headers={"Cache-Control": "no-store, no-cache, no-transform",
+                 "X-Accel-Buffering": "no", "X-Request-Id": request_id})
+
+
+@router.post("/{sid}/commands/{command_id}/abort", name="abort_command")
+async def abort_command(sid: str, command_id: str, request: Request, user: Identity):
+    from starlette.concurrency import run_in_threadpool
+    try:
+        body = await request.json()
+    except (ValueError, UnicodeError) as error:
+        raise reject(422, "INVALID_PAYLOAD", "请求参数无效") from error
+    if body != {}:
+        raise reject(422, "INVALID_PAYLOAD", "请求参数无效")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", sid) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", command_id):
+        raise reject(404, "LEARNING_RECORD_NOT_FOUND", "学习记录不存在")
+    request_id = uuid.uuid4().hex
+    status, scope = await gateway.student_request("GET",
+        f"/api/internal/platform/sessions/{sid}/scope", user, request_id=request_id)
+    if status != 200:
+        return result(status, scope, request_id)
+    course_id = str(scope.get("courseId") or "")
+    await run_in_threadpool(gateway.course_access, user, course_id)
+    status, data = await gateway.student_request("POST",
+        f"/api/session/{sid}/commands/{command_id}/abort", user, course_id, {},
+        command=True, request_id=request_id)
+    return result(status, data, request_id)
 
 
 @router.post("/{sid}/begin/{lesson_id}")
