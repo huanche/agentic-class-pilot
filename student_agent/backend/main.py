@@ -63,7 +63,7 @@ async def platform_session_boundary(request: Request, call_next):
         sid = remainder.split("/")[0]
         if sid not in {"start", "resume", "browser-restore", "platform-entry"}:
             if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", sid):
-                raise SessionError(404, "学习记录不存�?, code="LEARNING_RECORD_NOT_FOUND")
+                raise SessionError(404, "session not found", code="LEARNING_RECORD_NOT_FOUND")
             await run_in_threadpool(check_scope, sid, actor)
         if remainder == "browser-restore" or re.search(
                 r"/(discussion|message|end|postclass/start|postclass/message)$", remainder):
@@ -363,4 +363,5 @@ from backend.infrastructure.structured_logging import (  # noqa: E402
 
 setup_logging()
 app.add_middleware(RequestLoggingMiddleware)
+
 
