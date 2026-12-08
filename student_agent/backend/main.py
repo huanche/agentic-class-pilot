@@ -63,11 +63,11 @@ async def platform_session_boundary(request: Request, call_next):
         sid = remainder.split("/")[0]
         if sid not in {"start", "resume", "browser-restore", "platform-entry"}:
             if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", sid):
-                raise SessionError(404, "学习记录不存在", code="LEARNING_RECORD_NOT_FOUND")
+                raise SessionError(404, "学习记录不存�?, code="LEARNING_RECORD_NOT_FOUND")
             await run_in_threadpool(check_scope, sid, actor)
         if remainder == "browser-restore" or re.search(
                 r"/(discussion|message|end|postclass/start|postclass/message)$", remainder):
-            raise SessionError(410, "课堂已更新，请刷新页面", code="LEGACY_ENDPOINT_DISABLED")
+            raise SessionError(410, "课堂已更新，请刷新页�?, code="LEGACY_ENDPOINT_DISABLED")
         response = await call_next(request)
         if not response.headers.get("content-type", "").startswith("text/event-stream"):
             response.headers["Cache-Control"] = "no-store"
@@ -176,7 +176,7 @@ def health() -> dict:
     if not (os.environ.get("STUDENT_AGENT_API_KEY") or os.environ.get("LLM_API_KEY")):
         raise HTTPException(503, "课堂导师模型尚未配置")
     if not (os.environ.get("STUDENT_DATABASE_URL") or os.environ.get("DATABASE_URL")):
-        raise HTTPException(503, "学习数据库尚未配置")
+    if pi_runtime_client.runtime_client.active_lifespan and not pi_runtime_client.runtime_client.is_healthy():`r`n        raise HTTPException(503, "model runtime unavailable")`r`n        raise HTTPException(503, "学习数据库尚未配�?)
     return {"ok": True}
 
 
@@ -245,10 +245,7 @@ async def stream_command(sid: str, body: CommandRequest, request: Request):
     version = claimed["version"]
     debug = os.getenv("ENVIRONMENT", "development") != "production" and os.getenv("STUDENT_AGENT_DEBUG_TRACE", "").lower() in {"1", "true"}
     payload = dict(body.payload)
-    runtime_payload = {"commandId": command_id, "sessionId": sid, "kind": body.type,
-                       "payload": payload, "debugTrace": debug}
-    headers = {k: request.headers[k] for k in ("X-Request-Id", "X-Session-Id", "X-Command-Id") if k in request.headers}
-
+    base = claimed["base"]`r`n    runtime_payload = {"commandId": command_id, "sessionId": sid, "kind": body.type, "phase": base.get("phase"), "postclassStage": base.get("postclassStage"), "dialogue": base.get("dialogue"), "messages": base.get("messages", []), "studentMessageId": claimed.get("studentMessageId"), "payload": payload, "debugTrace": debug}`r`n    headers = {"X-Request-Id": request.headers.get("X-Request-Id", ""), "X-Session-Id": sid, "X-Command-Id": command_id}`r`n
     async def events():
         token = claimed["token"]
         yield "event: accepted\ndata: " + json.dumps({"commandId": command_id, "stateVersion": version, "debugEnabled": debug}) + "\n\n"
@@ -323,7 +320,7 @@ def reset_lesson(sid: str, body: CommandIdentity | ResetLessonRequest, backgroun
     if isinstance(body, CommandIdentity):
         return reset_command_response(sid, body)
     if current_identity.get():
-        raise SessionError(422, "重置请求缺少命令编号或版本", code="INVALID_PAYLOAD")
+        raise SessionError(422, "重置请求缺少命令编号或版�?, code="INVALID_PAYLOAD")
     return learning_session.reset_lesson(sid, body.launch_token, background_tasks)
 
 
@@ -358,7 +355,7 @@ def index():
     return FileResponse(OUT / "index.html")
 
 
-# structured request logging — added last so it wraps everything (outermost)
+# structured request logging �?added last so it wraps everything (outermost)
 from backend.infrastructure.structured_logging import (  # noqa: E402
     RequestLoggingMiddleware,
     setup_logging,
@@ -366,3 +363,4 @@ from backend.infrastructure.structured_logging import (  # noqa: E402
 
 setup_logging()
 app.add_middleware(RequestLoggingMiddleware)
+

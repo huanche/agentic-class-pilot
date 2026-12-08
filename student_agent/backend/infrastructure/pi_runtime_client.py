@@ -12,19 +12,22 @@ class RuntimeStatus:
     starting: bool = False
 
 class PiRuntimeClient:
-    def __init__(self):
+    def __init__(self, command=None):
         self.token = os.getenv('STUDENT_PI_RUNTIME_TOKEN') or secrets.token_hex(16)
         self.status = RuntimeStatus(url=os.getenv('STUDENT_PI_RUNTIME_URL'))
         self.process = None
         self._stop = threading.Event()
         self._thread = None
         self._restarts = 0
+        self.command = command
+        self.active_lifespan = False
 
     def start(self):
+        self.active_lifespan = True
         if self.status.url:
             self.status.healthy = True
             return
-        script = Path(__file__).resolve().parents[2] / 'pi_runtime' / 'dist' / 'server.js'
+        script = Path(self.command[1]) if self.command and len(self.command)>1 else Path(__file__).resolve().parents[2] / 'pi_runtime' / 'dist' / 'server.js'
         if not script.exists():
             return
         self._stop.clear()
@@ -37,13 +40,18 @@ class PiRuntimeClient:
             env = os.environ.copy(); env.update(PI_RUNTIME_HOST='127.0.0.1', PI_RUNTIME_PORT='0', PI_RUNTIME_TOKEN=self.token)
             try:
                 self.status.starting = True
-                self.process = subprocess.Popen(['node', str(Path(__file__).resolve().parents[2] / 'pi_runtime' / 'dist' / 'server.js')], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)
+                cmd = self.command or ['node', str(script)]
+                self.process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)
                 line = self.process.stdout.readline() if self.process.stdout else ''
                 data = json.loads(line)
                 if data.get('event') != 'pi_runtime_ready': raise ValueError('invalid handshake')
                 self.status.url = f"http://{data['host']}:{int(data['port'])}"
                 self.status.healthy = True; self.status.starting = False; delay = .1
-                self.process.wait()
+                def drain():
+                    if self.process and self.process.stdout:
+                        for _ in self.process.stdout: pass
+                reader = threading.Thread(target=drain, daemon=True); reader.start()
+                self.process.wait(); reader.join(timeout=1)
             except Exception:
                 self.status.healthy = False; self.status.starting = False
             finally:
@@ -59,6 +67,9 @@ class PiRuntimeClient:
     def ensure(self):
         if not self.status.url or not self.status.healthy:
             raise SessionError(503, 'model runtime unavailable', code='MODEL_UNAVAILABLE')
+
+    def is_healthy(self):
+        return bool(self.status.url and self.status.healthy)
 
     async def stream(self, payload, headers):
         self.ensure()
