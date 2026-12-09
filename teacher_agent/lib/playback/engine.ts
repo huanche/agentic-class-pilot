@@ -851,14 +851,11 @@ export class PlaybackEngine {
           })
           .catch((err) => {
             if (!this.isCurrentGeneration(generation)) return;
-            if (
-              (err instanceof Error && err.name === 'NotAllowedError') ||
-              this.audioPlayer.hasPreparedAudio(
-                speechAction.audioId || '',
-                (speechAction as LegacySpeechAction).audioUrl,
-              )
-            ) {
-              // Keep the timeline on this line until its narration can start.
+            if (err instanceof Error && err.name === 'NotAllowedError') {
+              // Autoplay policy: the audio exists but this frame may not start
+              // it without a gesture. Park on the line and surface the
+              // unlock affordance; a reading timer would advance the whole
+              // lesson silently.
               this.audioBlocked = true;
               this.callbacks.onAudioBlocked?.();
               return;

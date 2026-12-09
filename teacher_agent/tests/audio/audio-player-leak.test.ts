@@ -49,6 +49,24 @@ describe('AudioPlayer blob URL lifecycle', () => {
     expect(revokeObjectURL).toHaveBeenCalledWith('blob:fake-url-1');
   });
 
+  it('reports a buffered narration failure to the page and preserves autoplay recovery', async () => {
+    stubObjectUrl();
+    const play = vi
+      .fn<() => Promise<void>>()
+      .mockRejectedValueOnce(new DOMException('Needs a click', 'NotAllowedError'))
+      .mockRejectedValueOnce(new DOMException('Unable to decode audio', 'NotSupportedError'));
+    stubAudio(play);
+    const { AudioPlayer, audioSourceKey } = await import('@/lib/utils/audio-player');
+    const player = new AudioPlayer();
+    const onError = vi.fn();
+    player.setPreparedAudio(new Map([[audioSourceKey('audio-1'), new Blob(['audio'])]]), onError);
+
+    await expect(player.play('audio-1')).rejects.toMatchObject({ name: 'NotAllowedError' });
+    expect(onError).not.toHaveBeenCalled();
+    await expect(player.play('audio-1')).rejects.toMatchObject({ name: 'NotSupportedError' });
+    expect(onError).toHaveBeenCalledOnce();
+  });
+
   it('does not revoke during a successful play() (revocation is deferred to "ended")', async () => {
     const { revokeObjectURL } = stubObjectUrl();
     stubAudio(() => Promise.resolve());

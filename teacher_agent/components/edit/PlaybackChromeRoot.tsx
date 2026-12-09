@@ -731,7 +731,11 @@ export const PlaybackChromeRoot = forwardRef<PlaybackChromeRootHandle, PlaybackC
             prepared.release();
             return;
           }
-          audioPlayer.setPreparedAudio(prepared.audio);
+          audioPlayer.setPreparedAudio(prepared.audio, () => {
+            if (cancelled || !thisEngine || engineRef.current !== thisEngine) return;
+            thisEngine.stop();
+            setBufferedPage({ scene: currentScene, error: '本页配音无法播放，请重试' });
+          });
           setBufferedPage({ scene: currentScene, page: prepared });
         }
 

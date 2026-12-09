@@ -76,7 +76,7 @@ export async function preparePlaybackPage(
   const isNative = Boolean(nativePptxPage(stage, scene));
   const work: Array<() => Promise<unknown>> = [];
   if (document.fonts) work.push(() => abortable(document.fonts.ready, signal));
-  if (isNative) work.push(() => waitNativeDriver(scene.id, signal));
+  if (isNative) work.push(() => abortable(waitNativeDriver(scene.id), signal));
 
   const audioKeys = new Set<string>();
   for (const action of scene.actions ?? []) {

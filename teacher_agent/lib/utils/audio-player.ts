@@ -42,13 +42,11 @@ export class AudioPlayer {
   private playbackRate: number = 1;
   private requestToken: number = 0;
   private preparedAudio: ReadonlyMap<string, Blob> = new Map();
+  private onPreparedAudioError?: () => void;
 
-  public setPreparedAudio(audio: ReadonlyMap<string, Blob>): void {
+  public setPreparedAudio(audio: ReadonlyMap<string, Blob>, onError?: () => void): void {
     this.preparedAudio = audio;
-  }
-
-  public hasPreparedAudio(id: string, url?: string): boolean {
-    return this.preparedAudio.has(audioSourceKey(id, url));
+    this.onPreparedAudioError = onError;
   }
 
   /** The object URL backing the current audio element, if any. */
@@ -112,11 +110,11 @@ export class AudioPlayer {
    */
   public async play(audioId: string, legacyUrl?: string): Promise<boolean> {
     const requestToken = ++this.requestToken;
+    const buffered = this.preparedAudio.get(audioSourceKey(audioId, legacyUrl));
     // A new play supersedes any in-flight legacy fetch of the previous one.
     this.abortLegacyFetch();
     try {
-      let blob =
-        this.preparedAudio.get(audioSourceKey(audioId, legacyUrl)) ?? (await resolveBytes(audioId));
+      let blob = buffered ?? (await resolveBytes(audioId));
       if (requestToken !== this.requestToken) return false;
 
       let directUrl: string | undefined;
@@ -193,6 +191,13 @@ export class AudioPlayer {
       this.audio.playbackRate = this.playbackRate;
       return true;
     } catch (error) {
+      if (
+        buffered &&
+        requestToken === this.requestToken &&
+        !(error instanceof Error && error.name === 'NotAllowedError')
+      ) {
+        this.onPreparedAudioError?.();
+      }
       log.error('Failed to play audio:', error);
       throw error;
     }
