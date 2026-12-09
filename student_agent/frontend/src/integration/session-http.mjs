@@ -7,11 +7,7 @@ export async function requestSession(path, method = "GET", body, { signal, onStr
     headers: { ...(body ? { "Content-Type": "application/json" } : {}),
       ...(method !== "GET" && csrfToken ? { "X-CSRF-Token": csrfToken } : {}) },
     body: body ? JSON.stringify(body) : undefined }); }
-  catch (error) {
-    // Older hosts and existing browser fixtures may not expose the stream route yet.
-    if (stream && !signal?.aborted) return requestSession(path.replace("/commands/stream", "/commands"), method, body, { signal });
-    throw error;
-  }
+  catch (error) { throw error; }
   if (stream && !response.ok && response.status === 404)
     return requestSession(path.replace("/commands/stream", "/commands"), method, body, { signal });
   if (stream && response.ok) {
@@ -40,7 +36,6 @@ export async function requestSession(path, method = "GET", body, { signal, onStr
       if (terminal) break;
     }
     if (!terminal) throw new Error("导师回复流意外中断，请重试");
-    if (terminal.event === "completed") return terminal.data.sessionView;
     return terminal;
   }
   const data = await response.json().catch(() => ({}));

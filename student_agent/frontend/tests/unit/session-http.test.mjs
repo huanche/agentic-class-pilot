@@ -15,3 +15,24 @@ test("transport forwards cancellation and preserves durable failure receipts", a
   assert.equal(request.options.signal, abort.signal);
   assert.deepEqual(JSON.parse(request.options.body), { text: "原话" });
 });
+
+test("stream network errors are not retried on the non-stream endpoint", async t => {
+  const urls = [];
+  t.mock.method(globalThis, "fetch", async url => {
+    urls.push(url);
+    throw new TypeError("Failed to fetch");
+  });
+  await assert.rejects(requestSession("/session/s/commands/stream", "POST", { commandId: "c" }), /Failed to fetch/);
+  assert.deepEqual(urls, ["/api/session/s/commands/stream"]);
+});
+
+test("stream 404 responses fall back to the non-stream endpoint", async t => {
+  const urls = [];
+  t.mock.method(globalThis, "fetch", async url => {
+    urls.push(url);
+    if (urls.length === 1) return { ok: false, status: 404, json: async () => ({ detail: "Not Found" }) };
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  });
+  assert.deepEqual(await requestSession("/session/s/commands/stream", "POST", { commandId: "c" }), { ok: true });
+  assert.deepEqual(urls, ["/api/session/s/commands/stream", "/api/session/s/commands"]);
+});
