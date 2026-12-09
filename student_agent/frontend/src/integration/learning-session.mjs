@@ -19,6 +19,7 @@ export function createLearningSession({ request = requestSession, storage = () =
   let courseId = "", userId = "", courseKey = "demo", demo = false, busy = false, error = "", connectionError = "";
   let errorVersion;
   let streamingReply = null;
+  let activeStreamCommand = null;
   let streamingText = "", streamingToolCards = [], debugEnabled = false, debugTraces = [];
   let openingDiscussion = false;
   let epoch = 0, abort = new AbortController(), timer, refreshInFlight;
@@ -191,13 +192,13 @@ export function createLearningSession({ request = requestSession, storage = () =
         && screen === "postclass") target = "postclass";
     const exitScope = { lessonId: session.lessonId, generation: session.contentGeneration || 0 };
     return operate(async t => {
-      if (["start_discussion", "next_point", "previous_point", "continue_after_class"].includes(type)
+      if (["start_discussion", "continue_after_class"].includes(type)
         || ["submit_answer", "postclass_answer"].includes(type)) {
         openingDiscussion = type === "start_discussion";
         const payload = type === "continue_after_class" ? {} : type === "start_discussion" ? {} :
-          ["next_point", "previous_point"].includes(type) ? { taskId: session.currentTaskId } :
-          (action.cardId ? { text: "提交题卡作答", cardId: action.cardId, answers: action.answers, taskId: session.currentTaskId } : { text: action.text,
-          ...(session.currentTaskId ? { taskId: session.currentTaskId } : {}) });
+          ["next_point", "previous_point"].includes(type) ? { taskId: action.taskId ?? session.currentTaskId ?? session.currentTaskPublic?.taskId } :
+          (action.cardId ? { text: "提交题卡作答", cardId: action.cardId, answers: action.answers, taskId: action.taskId ?? session.currentTaskId ?? session.currentTaskPublic?.taskId } : { text: action.text,
+          ...((action.taskId ?? session.currentTaskId ?? session.currentTaskPublic?.taskId) ? { taskId: action.taskId ?? session.currentTaskId ?? session.currentTaskPublic?.taskId } : {}) });
         try { return await client.dispatch(sid, type, payload, {
           signal: t.signal,
           onStreamEvent({ event, data }) {
@@ -206,6 +207,7 @@ export function createLearningSession({ request = requestSession, storage = () =
               const { commandId, stateVersion } = data;
               debugEnabled = Boolean(data.debugEnabled); streamingText = ""; streamingToolCards = []; debugTraces = [];
               streamingReply = { commandId, stateVersion, debugEnabled, text: "" };
+              activeStreamCommand = { sid, commandId, type, text: action.text || "" };
             } else if (event === "text_delta" && streamingReply) {
               streamingText += data.delta; streamingReply = { ...streamingReply, text: streamingText };
             } else if (event === "tool_card" && data.card) {
@@ -269,7 +271,19 @@ export function createLearningSession({ request = requestSession, storage = () =
     }, { target, navigate: type === "exit_after_class" });
   }
 
-  return { initialize, loadLesson, dispatch, refresh, getView: () => current,
+  async function stopStreaming() {
+    const active = activeStreamCommand;
+    if (!active || !session?.sessionId) return null;
+    const result = await client.abortCommand(active.sid, active.commandId);
+    if (result.sessionView) adopt(result.sessionView, ticket(), { preserveScreen: true });
+    activeStreamCommand = null;
+    clearStream();
+    busy = false;
+    emit();
+    return result;
+  }
+
+  return { initialize, loadLesson, dispatch, refresh, stop: stopStreaming, stopStreaming, getView: () => current,
     lessonPhase: lessonId => browser.lessonPhase(courseKey, lessonId),
     subscribe(listener) {
       listeners.add(listener); listener(current); schedule();

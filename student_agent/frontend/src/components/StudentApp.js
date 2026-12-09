@@ -324,6 +324,15 @@ export default function StudentApp() {
     finally { setOptimistic(null); setReplyPending(false); }
   }
 
+  async function stopStreaming() {
+    const result = await controller.stopStreaming?.();
+    if (result?.status === "cancelled" && result.restoredText && !input.trim()) {
+      setInput(result.restoredText);
+      try { if (draftKey) localStorage.setItem(draftKey, result.restoredText); } catch {}
+    }
+    setOptimistic(null); setReplyPending(false);
+  }
+
   async function help(text) {
     setReplyPending(true);
     try { await perform("request_help", { text }); }
@@ -447,7 +456,7 @@ export default function StudentApp() {
             ? <div className="conversation-complete" role="status"><strong>课堂对话已完成</strong><p>{typedFlow ? "点击下方按钮查看反馈，再选择回看或继续巩固。" : "点击下方按钮查看本课反馈。还想继续学习，可以在课后回看视频或与 AI 对话。"}</p></div>
             : <form className="composer" onSubmit={event => send(event)}>
               <textarea className="composer__input" ref={composerInput} rows={1} disabled={dynamicFlow && (paused || !can(phase === "postclass" ? "postclass_answer" : "submit_answer"))} value={input} onChange={(event) => editInput(event.target.value)} onKeyDown={handleComposerKeyDown} placeholder={phase === "postclass" && postclassStage === "open" ? "自由向 AI 提问…" : "说说你的理解，或提出问题…"} aria-label="输入复述或讨论" />
-              <button className="composer__send" type="submit" disabled={busy || !input.trim() || (dynamicFlow && !can(phase === "postclass" ? "postclass_answer" : "submit_answer"))} aria-label="发送">↑</button>
+              {busy && streamingReply ? <button className="composer__send" type="button" aria-label="停止" onClick={stopStreaming}>停止</button> : <button className="composer__send" type="submit" disabled={busy || !input.trim() || (dynamicFlow && !can(phase === "postclass" ? "postclass_answer" : "submit_answer"))} aria-label="发送">↑</button>}
             </form>}
           {dynamicFlow && <div className="conversation-actions" aria-label="学习操作">
             {allowedCommands.includes("request_help") && <><button className="btn btn--ghost" type="button" disabled={!can("request_help")} onClick={() => help("请给我一个提示。")}>给个提示</button><button className="btn btn--ghost" type="button" disabled={!can("request_help")} onClick={() => help("请举一个例子帮助我理解。")}>举个例子</button></>}

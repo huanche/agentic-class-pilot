@@ -11,6 +11,7 @@ export function createLearningClient({ request, storage = () => globalThis.local
   let userId = "";
   const pending = new Map();
   const inFlight = new Map();
+  let activeStream = null;
   const key = sid => `student_pending_command:${userId}:${sid}`;
   function read(sid) {
     if (pending.has(sid)) return pending.get(sid);
@@ -89,12 +90,26 @@ export function createLearningClient({ request, storage = () => globalThis.local
       } else if ((!receipt || receipt.status === "failed") && options.onStreamEvent
           && (["start_discussion", "next_point", "previous_point", "continue_after_class"].includes(command.type)
             || ["submit_answer", "postclass_answer"].includes(command.type))) {
-        const terminal = await request(`/session/${sid}/commands/stream`, "POST", command, {
+        const streamController = new AbortController();
+        const relayAbort = () => streamController.abort(options.signal?.reason);
+        options.signal?.addEventListener("abort", relayAbort, { once: true });
+        activeStream = { sid, commandId: command.commandId, kind: command.type,
+          text: command.payload?.text || "", controller: streamController, explicitStop: false };
+        let terminal;
+        try {
+          terminal = await request(`/session/${sid}/commands/stream`, "POST", command, {
           ...options,
           onStreamEvent(frame) {
             if (frame.data.commandId === command.commandId) options.onStreamEvent(frame);
           },
-        });
+          });
+        } catch (streamError) {
+          if (streamError.status !== 404) throw streamError;
+          terminal = await request(`/session/${sid}/commands`, "POST", { ...command }, options);
+        } finally {
+          options.signal?.removeEventListener("abort", relayAbort);
+          if (activeStream?.commandId === command.commandId) activeStream = null;
+        }
         check();
         if (terminal?.sessionView && terminal.status) {
           receipt = terminal;
@@ -175,6 +190,16 @@ export function createLearningClient({ request, storage = () => globalThis.local
     return command;
   }
   return {
+    async abortCommand(sid, commandId) {
+      const stream = activeStream?.sid === sid && activeStream?.commandId === commandId ? activeStream : null;
+      if (stream) stream.explicitStop = true;
+      const response = await request(`/session/${sid}/commands/${commandId}/abort`, "POST", {});
+      if (stream) stream.controller.abort(new DOMException("Stopped", "AbortError"));
+      if (response?.sessionView) observe(response.sessionView);
+      if (["cancelled", "completed"].includes(response?.status)
+          && read(sid)?.commandId === commandId) save(sid, null);
+      return { ...response, restoredText: response?.status === "cancelled" ? (stream?.text || null) : null };
+    },
     setIdentity(id) {
       if (id !== userId) { views.clear(); pending.clear(); inFlight.clear(); }
       userId = id || "";
