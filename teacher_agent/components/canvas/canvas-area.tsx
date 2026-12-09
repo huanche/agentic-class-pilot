@@ -16,6 +16,7 @@ import { ClassroomCompletePageConnected } from '@/components/scene-renderers/cla
 interface CanvasAreaProps extends CanvasToolbarProps {
   readonly currentScene: Scene | null;
   readonly mode: StageMode;
+  readonly playbackBlocked: boolean;
   readonly studentPlayer?: boolean;
   readonly hideToolbar?: boolean;
   readonly isPendingScene?: boolean;
@@ -29,6 +30,7 @@ export function CanvasArea({
   currentSceneIndex,
   scenesCount,
   mode,
+  playbackBlocked,
   studentPlayer,
   engineState,
   isLiveSession,
@@ -88,7 +90,10 @@ export function CanvasArea({
   );
 
   return (
-    <div className="w-full h-full flex flex-col bg-gray-50 dark:bg-gray-900 group/canvas">
+    <div
+      inert={playbackBlocked}
+      className="isolate w-full h-full flex flex-col bg-gray-50 dark:bg-gray-900 group/canvas"
+    >
       {/* Slide area — takes remaining space */}
       <div
         className={cn(

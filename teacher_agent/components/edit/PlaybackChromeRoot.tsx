@@ -1612,6 +1612,7 @@ export const PlaybackChromeRoot = forwardRef<PlaybackChromeRootHandle, PlaybackC
             <CanvasArea
               key={bufferAttempt}
               currentScene={activeBuffer?.page?.scene ?? currentScene}
+              playbackBlocked={buffering || audioBlocked}
               studentPlayer={videoOnly}
               currentSceneIndex={currentSceneIndex}
               scenesCount={totalScenesCount}
