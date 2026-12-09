@@ -1860,3 +1860,9 @@ body::before { background: none; }
 @media (max-width: 780px) {
   .join-fab { right: 16px; bottom: 16px; }
 }
+.tool-micro-card { margin: 10px 0; padding: 10px 12px; border: 1px solid var(--brand-border); border-radius: 10px; background: var(--brand-soft); font-size: 13px; }
+.tool-micro-card strong { display: block; margin-top: 3px; }
+.debug-trace-drawer { margin-top: 10px; border-top: 1px solid var(--hairline); font-size: 12px; }
+.debug-trace-drawer summary { cursor: pointer; padding: 6px 0; color: var(--text-2); }
+.debug-trace { padding: 6px; border-top: 1px solid var(--hairline); }
+.debug-trace pre { margin: 4px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }

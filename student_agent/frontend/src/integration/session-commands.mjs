@@ -87,8 +87,8 @@ export function createLearningClient({ request, storage = () => globalThis.local
           receipt = await request(`/session/${sid}/commands`, "POST", { ...command }, options);
         }
       } else if ((!receipt || receipt.status === "failed") && options.onStreamEvent
-          && (command.type === "start_discussion" || (["submit_answer", "postclass_answer"].includes(command.type)
-            && !command.payload.cardId))) {
+          && (["start_discussion", "next_point", "previous_point", "continue_after_class"].includes(command.type)
+            || ["submit_answer", "postclass_answer"].includes(command.type))) {
         const terminal = await request(`/session/${sid}/commands/stream`, "POST", command, {
           ...options,
           onStreamEvent(frame) {

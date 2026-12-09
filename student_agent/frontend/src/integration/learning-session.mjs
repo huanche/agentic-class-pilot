@@ -19,6 +19,7 @@ export function createLearningSession({ request = requestSession, storage = () =
   let courseId = "", userId = "", courseKey = "demo", demo = false, busy = false, error = "", connectionError = "";
   let errorVersion;
   let streamingReply = null;
+  let streamingText = "", streamingToolCards = [], debugEnabled = false, debugTraces = [];
   let openingDiscussion = false;
   let epoch = 0, abort = new AbortController(), timer, refreshInFlight;
   let stableLesson, stableLessonKey;
@@ -36,12 +37,13 @@ export function createLearningSession({ request = requestSession, storage = () =
     return { ...(session || {}), userId, screen: openingDiscussion && streamingReply?.text ? "discussion" : screen,
       courses, course, lesson, platformUrl, busy, error, connectionError, streamingReply,
       messages: session?.messages || [], postclassMessages: session?.postclassMessages || [],
+      streamingText, streamingToolCards, debugEnabled, debugTraces,
       flowVersion: session?.flowVersion || "legacy_recall_v3",
       preparation: session?.preparation || "idle", allowedCommands: session?.allowedCommands || [] };
   }
   function emit() { current = project(); for (const listener of listeners) listener(current); }
   function stopTimer() { if (timer !== undefined) clearTimer(timer); timer = undefined; }
-  function clearStream() { streamingReply = null; openingDiscussion = false; }
+  function clearStream() { streamingReply = null; streamingText = ""; streamingToolCards = []; debugTraces = []; openingDiscussion = false; }
   function cancel() { stopTimer(); abort.abort(); abort = new AbortController(); epoch++; refreshInFlight = null; clearStream(); }
   function ticket() { return { epoch, signal: abort.signal }; }
   function valid(t) { return t.epoch === epoch && !t.signal.aborted; }
@@ -189,23 +191,36 @@ export function createLearningSession({ request = requestSession, storage = () =
         && screen === "postclass") target = "postclass";
     const exitScope = { lessonId: session.lessonId, generation: session.contentGeneration || 0 };
     return operate(async t => {
-      if (type === "start_discussion" || (["submit_answer", "postclass_answer"].includes(type) && !action.cardId)) {
+      if (["start_discussion", "next_point", "previous_point", "continue_after_class"].includes(type)
+        || ["submit_answer", "postclass_answer"].includes(type)) {
         openingDiscussion = type === "start_discussion";
-        const payload = openingDiscussion ? {} : { text: action.text,
-          ...(session.currentTaskId ? { taskId: session.currentTaskId } : {}) };
-        return client.dispatch(sid, type, payload, {
+        const payload = type === "continue_after_class" ? {} : type === "start_discussion" ? {} :
+          ["next_point", "previous_point"].includes(type) ? { taskId: session.currentTaskId } :
+          (action.cardId ? { text: "提交题卡作答", cardId: action.cardId, answers: action.answers, taskId: session.currentTaskId } : { text: action.text,
+          ...(session.currentTaskId ? { taskId: session.currentTaskId } : {}) });
+        try { return await client.dispatch(sid, type, payload, {
           signal: t.signal,
           onStreamEvent({ event, data }) {
             if (!valid(t)) return;
             if (event === "accepted") {
-              const { commandId, stateVersion, debugEnabled } = data;
+              const { commandId, stateVersion } = data;
+              debugEnabled = Boolean(data.debugEnabled); streamingText = ""; streamingToolCards = []; debugTraces = [];
               streamingReply = { commandId, stateVersion, debugEnabled, text: "" };
             } else if (event === "text_delta" && streamingReply) {
-              streamingReply = { ...streamingReply, text: streamingReply.text + data.delta };
+              streamingText += data.delta; streamingReply = { ...streamingReply, text: streamingText };
+            } else if (event === "tool_card" && data.card) {
+              if (!streamingToolCards.some(card => card.id && card.id === data.card.id)) streamingToolCards = [...streamingToolCards, data.card];
+            } else if (event === "debug_trace" && debugEnabled) {
+              debugTraces = [...debugTraces, data];
+            } else if (event === "completed") {
+              streamingText = ""; streamingToolCards = [];
             } else return;
             emit();
           },
-        });
+        }); } catch (failure) {
+          if (type === "continue_after_class") return api(t, `/session/${sid}/${routes[type]}`, "POST", undefined);
+          throw failure;
+        }
       }
       if (type === "replay") {
         let playable = current.lesson;
