@@ -7,6 +7,9 @@ import { requestSession } from "../integration/session-http.mjs";
 import LessonFeedback from "./LessonFeedback";
 import QuestionGroup from "./QuestionGroup";
 import LessonProgress, { STAGE_TITLES } from "./LessonProgress";
+import SafeMarkdown from "./SafeMarkdown";
+import ToolMicroCard from "./ToolMicroCard";
+import DebugTraceDrawer from "./DebugTraceDrawer";
 
 function conversationTimeline(messages, groups) {
   const groupsById = new Map(groups.map(group => [group.id, group]));
@@ -60,6 +63,7 @@ export default function StudentApp() {
     flowVersion, progressSummary, videoUpdated, allowedCommands, activityStatus } = learning;
   const phase = learning.screen;
   const busy = learning.busy;
+  const streamingReply = learning.streamingReply;
   const dynamicFlow = flowVersion === "dynamic_dialogue_v1";
   const typedFlow = Boolean(learning.typedTeaching);
   const continuousDialogue = Boolean(learning.continuousDialogue);
@@ -320,6 +324,15 @@ export default function StudentApp() {
     finally { setOptimistic(null); setReplyPending(false); }
   }
 
+  async function stopStreaming() {
+    const result = await controller.stopStreaming?.();
+    if (result?.status === "cancelled" && result.restoredText && !input.trim()) {
+      setInput(result.restoredText);
+      try { if (draftKey) localStorage.setItem(draftKey, result.restoredText); } catch {}
+    }
+    setOptimistic(null); setReplyPending(false);
+  }
+
   async function help(text) {
     setReplyPending(true);
     try { await perform("request_help", { text }); }
@@ -427,7 +440,8 @@ export default function StudentApp() {
               data-anchor={item.key} data-after-class={item.afterClass || undefined} tabIndex={-1}>
               {item.message.role !== "student" && <div className="msg__avatar">AI</div>}
               <div className="msg__bubble">{item.message.role !== "student" && STAGE_TITLES[item.message.phase]
-                && <span className="msg__stage">{stageTitle(item.message.phase)}</span>}{item.message.text}</div>
+                && <span className="msg__stage">{stageTitle(item.message.phase)}</span>}
+                {item.message.role === "student" ? item.message.text : <SafeMarkdown>{item.message.text}</SafeMarkdown>}{item.message.role !== "student" && (item.message.toolCards || []).filter(card => card.kind !== "question_card" || !item.message.cardId).map((card, i) => <ToolMicroCard key={card.id || i} card={card} busy={busy} onSubmit={submitCard} />)}</div>
             </div> : <div className="msg msg--ai" data-active-card={item.group.active ? "" : undefined} key={item.key}
               data-card-id={item.group.id}
               data-anchor={item.key} data-after-class={item.afterClass || undefined} tabIndex={-1}>
@@ -436,13 +450,13 @@ export default function StudentApp() {
                 busy={busy || item.group.active === false || (phase === "discussion" && agentStage === "wrapup" && !reviewingCard)}
                 onSubmit={submitCard} /></div>
             </div>)}
-            {replyPending && <div className="msg msg--ai" role="status" aria-label="AI 正在回复"><div className="msg__avatar" aria-hidden="true">AI</div><div className="msg__bubble typing" aria-hidden="true"><span /><span /><span /></div></div>}
+            {(replyPending || streamingReply?.text || learning.streamingToolCards?.length) && <div className="msg msg--ai" role="status" aria-label="AI 正在回复"><div className="msg__avatar" aria-hidden="true">AI</div><div className="msg__bubble">{learning.streamingToolCards?.map((card, i) => <ToolMicroCard key={card.id || i} card={card} busy={busy} onSubmit={submitCard} />)}{streamingReply?.text ? <SafeMarkdown>{streamingReply.text}</SafeMarkdown> : <div className="typing" aria-hidden="true"><span /><span /><span /></div>}<DebugTraceDrawer enabled={learning.debugEnabled === true} traces={learning.debugTraces} /></div></div>}
           </div>
           {!continuousDialogue && (((phase === "discussion" || (dynamicFlow && phase === "postclass")) && agentStage === "wrapup" && !reviewingCard) || (typedFlow && phase === "postclass" && postclassStage !== "remediation"))
             ? <div className="conversation-complete" role="status"><strong>课堂对话已完成</strong><p>{typedFlow ? "点击下方按钮查看反馈，再选择回看或继续巩固。" : "点击下方按钮查看本课反馈。还想继续学习，可以在课后回看视频或与 AI 对话。"}</p></div>
             : <form className="composer" onSubmit={event => send(event)}>
               <textarea className="composer__input" ref={composerInput} rows={1} disabled={dynamicFlow && (paused || !can(phase === "postclass" ? "postclass_answer" : "submit_answer"))} value={input} onChange={(event) => editInput(event.target.value)} onKeyDown={handleComposerKeyDown} placeholder={phase === "postclass" && postclassStage === "open" ? "自由向 AI 提问…" : "说说你的理解，或提出问题…"} aria-label="输入复述或讨论" />
-              <button className="composer__send" type="submit" disabled={busy || !input.trim() || (dynamicFlow && !can(phase === "postclass" ? "postclass_answer" : "submit_answer"))} aria-label="发送">↑</button>
+              {busy && streamingReply ? <button className="composer__send" type="button" aria-label="停止" onClick={stopStreaming}>停止</button> : <button className="composer__send" type="submit" disabled={busy || !input.trim() || (dynamicFlow && !can(phase === "postclass" ? "postclass_answer" : "submit_answer"))} aria-label="发送">↑</button>}
             </form>}
           {dynamicFlow && <div className="conversation-actions" aria-label="学习操作">
             {allowedCommands.includes("request_help") && <><button className="btn btn--ghost" type="button" disabled={!can("request_help")} onClick={() => help("请给我一个提示。")}>给个提示</button><button className="btn btn--ghost" type="button" disabled={!can("request_help")} onClick={() => help("请举一个例子帮助我理解。")}>举个例子</button></>}
@@ -468,7 +482,7 @@ export default function StudentApp() {
           <div className="chat conversation-log" role="log" aria-label="历史课堂与课后对话">
             {historyItems.map(item => item.kind === "message" ? <div className={`msg msg--${item.message.role === "student" ? "me" : "ai"}`} key={item.key}>
               {item.message.role !== "student" && <div className="msg__avatar">AI</div>}
-              <div className="msg__bubble"><span className="msg__stage">{String(item.message.phase || "").startsWith("postclass-") ? "课后对话" : STAGE_TITLES[item.message.phase] || "课堂对话"}</span>{item.message.text}</div>
+              <div className="msg__bubble"><span className="msg__stage">{String(item.message.phase || "").startsWith("postclass-") ? "课后对话" : STAGE_TITLES[item.message.phase] || "课堂对话"}</span>{item.message.role === "student" ? item.message.text : <SafeMarkdown>{item.message.text}</SafeMarkdown>}{item.message.role !== "student" && (item.message.toolCards || []).filter(card => card.kind !== "question_card" || !item.message.cardId).map((card, i) => <ToolMicroCard key={card.id || i} card={card} busy={busy} onSubmit={submitCard} />)}</div>
             </div> : <div className="msg msg--ai" key={item.key}>
               <div className="msg__avatar">AI</div>
               <div className="msg__bubble question-group__bubble"><QuestionGroup group={item.group} busy onSubmit={() => {}} /></div>

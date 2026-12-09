@@ -11,6 +11,7 @@ export function createLearningClient({ request, storage = () => globalThis.local
   let userId = "";
   const pending = new Map();
   const inFlight = new Map();
+  let activeStream = null;
   const key = sid => `student_pending_command:${userId}:${sid}`;
   function read(sid) {
     if (pending.has(sid)) return pending.get(sid);
@@ -86,11 +87,59 @@ export function createLearningClient({ request, storage = () => globalThis.local
           check();
           receipt = await request(`/session/${sid}/commands`, "POST", { ...command }, options);
         }
+      } else if ((!receipt || receipt.status === "failed") && options.onStreamEvent
+          && (["start_discussion", "next_point", "previous_point", "continue_after_class"].includes(command.type)
+            || ["submit_answer", "postclass_answer"].includes(command.type))) {
+        const streamController = new AbortController();
+        const relayAbort = () => streamController.abort(options.signal?.reason);
+        options.signal?.addEventListener("abort", relayAbort, { once: true });
+        activeStream = { sid, commandId: command.commandId, kind: command.type,
+          text: command.payload?.text || "", controller: streamController, explicitStop: false };
+        let terminal;
+        try {
+          terminal = await request(`/session/${sid}/commands/stream`, "POST", command, {
+          ...options,
+          onStreamEvent(frame) {
+            if (frame.data.commandId === command.commandId) options.onStreamEvent(frame);
+          },
+          });
+        } catch (streamError) {
+          if (streamError.status !== 404) throw streamError;
+          terminal = await request(`/session/${sid}/commands`, "POST", { ...command }, options);
+        } finally {
+          options.signal?.removeEventListener("abort", relayAbort);
+          if (activeStream?.commandId === command.commandId) activeStream = null;
+        }
+        check();
+        if (terminal?.sessionView && terminal.status) {
+          receipt = terminal;
+          // Compatibility fallback for hosts that only implement the JSON command route.
+          if (receipt.status === "completed") {
+            if (read(sid)?.commandId === command.commandId) save(sid, null);
+            return observe(receipt.sessionView);
+          }
+        } else {
+        const { event, data } = terminal;
+        if (data.commandId !== command.commandId) throw new Error("回复与当前命令不匹配，请刷新后重试");
+        receipt = event === "completed"
+          ? { commandId: data.commandId, status: "completed", sessionView: data.sessionView }
+          : { ...data, status: data.status || event };
+        if (event === "error") {
+          const error = new Error(data.detail || "导师回复失败，请重试");
+          error.code = data.code;
+          error.retryable = data.retryable;
+          const previous = views.get(sid);
+          error.sessionView = observe(data.sessionView || { ...previous, stateVersion: data.stateVersion });
+          if (!data.retryable && read(sid)?.commandId === command.commandId) save(sid, null);
+          throw error;
+        }
+        }
       } else if (!receipt || receipt.status === "failed") {
         receipt = await request(`/session/${sid}/commands`, "POST", { ...command }, options);
       }
     } catch (error) {
       if (!error.commandResult) {
+        if (error.sessionView) throw error;
         if (["VERSION_CONFLICT", "CONTENT_CHANGED", "TASK_CHANGED", "COMMAND_CANCELLED", "SESSION_RESET"].includes(error.code)) {
           save(sid, null);
           // Refresh the authoritative task; never replay the old answer against a new task.
@@ -141,6 +190,16 @@ export function createLearningClient({ request, storage = () => globalThis.local
     return command;
   }
   return {
+    async abortCommand(sid, commandId) {
+      const stream = activeStream?.sid === sid && activeStream?.commandId === commandId ? activeStream : null;
+      if (stream) stream.explicitStop = true;
+      const response = await request(`/session/${sid}/commands/${commandId}/abort`, "POST", {});
+      if (stream) stream.controller.abort(new DOMException("Stopped", "AbortError"));
+      if (response?.sessionView) observe(response.sessionView);
+      if (["cancelled", "completed"].includes(response?.status)
+          && read(sid)?.commandId === commandId) save(sid, null);
+      return { ...response, restoredText: response?.status === "cancelled" ? (stream?.text || null) : null };
+    },
     setIdentity(id) {
       if (id !== userId) { views.clear(); pending.clear(); inFlight.clear(); }
       userId = id || "";
@@ -164,7 +223,7 @@ export function createLearningClient({ request, storage = () => globalThis.local
       const loaded = observe(incoming);
       const submission = loaded?.pendingSubmission;
       if (submission && ["pending", "processing"].includes(submission.status) && userId) {
-        try { return await submit(loaded.sessionId, read(loaded.sessionId), options); }
+        try { return await submit(loaded.sessionId, read(loaded.sessionId), { ...options, recover: true }); }
         catch (error) { if ([401, 403].includes(error.status)) throw error; return error.sessionView || loaded; }
       }
       const saved = loaded?.sessionId && read(loaded.sessionId);
