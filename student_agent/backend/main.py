@@ -121,6 +121,10 @@ class ResetLessonRequest(BaseModel):
     launch_token: str = ""
 
 
+class AbortCommandRequest(BaseModel):
+    launch_token: str = ""
+
+
 class ResumeRequest(StartRequest):
     lesson_id: str = Field(min_length=1, max_length=200)
 
@@ -303,6 +307,18 @@ def command_response(result):
 @app.post("/api/session/{sid}/commands/{command_id}/status")
 def command_status(sid: str, command_id: str, body: StartRequest):
     return command_runtime.status(sid, command_id, body.launch_token)
+
+
+@app.post("/api/session/{sid}/commands/{command_id}/abort")
+async def abort_command(sid: str, command_id: str, body: AbortCommandRequest | None = None):
+    launch_token = body.launch_token if body else ""
+    command_runtime.authorize(sid, launch_token)
+    outcome = commands.cancel(sid, command_id)
+    if outcome is None:
+        raise SessionError(404, "command not found", code="COMMAND_NOT_FOUND")
+    if outcome["status"] == "cancelled":
+        await pi_runtime_client.runtime_client.abort(command_id, {"X-Session-Id": sid, "X-Command-Id": command_id})
+    return command_runtime.result(sid, command_id, launch_token)
 
 
 @app.post("/api/session/{sid}/learning-records")

@@ -25,12 +25,13 @@ class PiRuntimeClient:
 
     def start(self):
         self.active_lifespan = True
-        if self.status.url:
-            self.status.healthy = True
-            return
         self.token = os.getenv('STUDENT_PI_RUNTIME_TOKEN') or self.token
         configured = os.getenv('STUDENT_PI_RUNTIME_URL')
-        if configured: self.status.url = configured
+        if configured or self.status.url:
+            self.status.url = configured or self.status.url
+            self.status.healthy = True
+            self.status.starting = False
+            return
         script = Path(self.command[1]) if self.command and len(self.command)>1 else self._default_script
         if not script.exists() and not self.status.url:
             return
@@ -92,5 +93,20 @@ class PiRuntimeClient:
         except Exception as exc:
             self.status.healthy = False
             raise SessionError(503, str(exc), code='MODEL_UNAVAILABLE') from exc
+
+    async def abort(self, command_id: str, headers: dict | None = None) -> dict:
+        """Best-effort cancellation of a turn in the Pi runtime."""
+        if not self.status.url:
+            return {"status": "unavailable"}
+        request_headers = {'X-Pi-Runtime-Token': self.token}
+        if headers:
+            request_headers.update({k: v for k, v in headers.items() if k.startswith('X-')})
+        try:
+            async with httpx.AsyncClient(timeout=5) as client:
+                response = await client.post(self.status.url + f'/v1/turns/{command_id}/abort', headers=request_headers)
+                response.raise_for_status()
+                return response.json()
+        except Exception:
+            return {"status": "unavailable"}
 
 runtime_client = PiRuntimeClient()

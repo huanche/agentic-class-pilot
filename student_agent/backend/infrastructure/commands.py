@@ -185,6 +185,24 @@ def fail(sid, command_id, token, failure):
                            (_json(failure), sid, command_id, token))
 
 
+def cancel(sid, command_id):
+    """Cancel a command while preserving the accepted session version."""
+    with database._db() as connection:
+        record = persistence.lock_record(connection, sid)
+        command = _command(connection, sid, command_id)
+        if not command:
+            return None
+        if command["status"] == "completed":
+            return {"status": "completed", "command": command}
+        if command["status"] == "cancelled":
+            return {"status": "cancelled", "command": command}
+        connection.execute("UPDATE student.student_commands SET status='cancelled',base_state='{}',"
+                           "claim_token=NULL,lease_until=NULL,updated_at=now() "
+                           "WHERE session_key=%s AND command_id=%s", (sid, command_id))
+        command.update(status="cancelled", token=None, live=False)
+        return {"status": "cancelled", "command": command}
+
+
 def complete_reset(sid, command_id, token, fresh):
     with database._db() as connection:
         unlocked = scope(sid)
