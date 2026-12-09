@@ -1,5 +1,5 @@
 import { type NextRequest, NextResponse } from 'next/server';
-import { readClassroom } from '@/lib/server/classroom-storage';
+import { readStudentClassroom } from '@/lib/server/published-interactive-classroom';
 import {
   readPublishedKnowledgePackage,
   readServerCourse,
@@ -152,7 +152,7 @@ export async function GET(
       (scope.type === 'lesson' ? (scope.lessonId as string | undefined) : undefined);
     if (!lessonId || !teacherLessons.has(lessonId) || selected.has(lessonId)) continue;
     const lesson = teacherLessons.get(lessonId)!;
-    const classroom = await readClassroom(artifact.classroomId!);
+    const classroom = await readStudentClassroom(artifact.classroomId!);
     if (!classroom) {
       // Same failure the platform raises today for a missing snapshot.
       return NextResponse.json(

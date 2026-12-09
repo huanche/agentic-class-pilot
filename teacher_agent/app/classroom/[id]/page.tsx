@@ -2,8 +2,7 @@
 
 import { EmbeddedSettingsSync } from '@/components/course-space/workspace-settings';
 import { ClassroomCaptureSurface } from '@/components/classroom-video/capture-surface';
-import { ClassroomVideoViewer } from '@/components/classroom-video/video-viewer';
-import type { ClassroomVideoManifest } from '@/lib/classroom-video/types';
+import { ClassroomMp4Export } from '@/components/classroom-video/mp4-export';
 
 import { Stage } from '@/components/stage';
 import { ThemeProvider } from '@/lib/hooks/use-theme';
@@ -48,34 +47,13 @@ const log = createLogger('Classroom');
 export default function ClassroomRoute() {
   const params = useParams();
   const query = useSearchParams();
-  const pathname = usePathname();
   const id = params?.id as string;
   const capture = query.get('capture');
-  if (capture) return <ClassroomCaptureSurface key={`${id}:${capture}`} id={id} version={capture} />;
-  if (query.get('video') === '1') return <ClassroomVideoViewer key={id} id={id} draft={query.get('draft') === '1'} trial={query.get('trial') === '1'} returnTo={query.get('from')} />;
-  if (pathname.startsWith('/classroom-player/'))
-    return <PublishedClassroomGate key={id} id={id} embedded={query.get('embedded') === 'player'} />;
+  if (capture)
+    return <ClassroomCaptureSurface key={`${id}:${capture}`} id={id} version={capture} />;
+  if (query.get('export') === 'mp4' && query.get('embedded') !== 'player')
+    return <ClassroomMp4Export key={id} id={id} returnTo={query.get('from')} />;
   return <ClassroomDetailPage />;
-}
-
-function PublishedClassroomGate({ id, embedded }: { id: string; embedded: boolean }) {
-  const [manifest, setManifest] = useState<ClassroomVideoManifest | null | undefined>();
-  const [videoError, setVideoError] = useState('');
-  useEffect(() => {
-    let disposed = false;
-    void fetch(`/api/classroom?id=${encodeURIComponent(id)}&video=published`, { cache: 'no-store' })
-      .then(async (r) => { if (!r.ok) throw new Error('课件读取失败，请重新加载'); return r.json(); })
-      .then((body) => { if (!disposed) setManifest(body.manifest || null); })
-      .catch((e) => { if (!disposed) setVideoError(e.message); });
-    return () => { disposed = true; };
-  }, [id]);
-  if (videoError) return <p role="alert" className="p-8">{videoError}<button className="ml-3 rounded border px-3 py-1" onClick={() => location.reload()}>重新加载</button></p>;
-  if (manifest === undefined) return <p className="p-8">正在读取课件…</p>;
-  return manifest ? (
-    <ClassroomVideoViewer id={id} draft={false} initial={manifest} embedded={embedded} />
-  ) : (
-    <ClassroomDetailPage />
-  );
 }
 
 function ClassroomDetailPage() {
@@ -125,11 +103,16 @@ function ClassroomDetailPage() {
   });
 
   const loadClassroom = useCallback(
-    async (isEffectCurrent: () => boolean = () => true, refreshServer = false) => {
+    async (
+      isEffectCurrent: () => boolean = () => true,
+      refreshServer = false,
+      background = false,
+    ) => {
       if (refreshServer) await flushStageSave();
       if (!isEffectCurrent()) return;
       const loadToken = claimStageSceneLoadToken();
       const isCurrent = () => isEffectCurrent() && isCurrentStageSceneLoadToken(loadToken);
+      let refreshError: string | null = null;
 
       await runClassroomLoad({
         classroomId,
@@ -172,7 +155,7 @@ function ClassroomDetailPage() {
                 ]),
               );
             if (
-              !preferServerClassroom &&
+              (refreshServer || !preferServerClassroom) &&
               current.stage?.id === id &&
               versions(current.scenes) === versions(classroom.scenes) &&
               JSON.stringify(current.stage.generationPlan) ===
@@ -212,10 +195,15 @@ function ClassroomDetailPage() {
         getSettings: () => useSettingsStore.getState(),
         getAgent: (id) => useAgentRegistry.getState().getAgent(id),
         restoreAgentSelection: defaultClassroomLoadDeps.restoreAgentSelection,
-        setError,
-        setLoading,
+        setError: background
+          ? (message) => {
+              refreshError = message;
+            }
+          : setError,
+        setLoading: background ? () => {} : setLoading,
         log,
       });
+      if (refreshError) throw new Error(refreshError);
     },
     [classroomId, embeddedCourseWorkspace, loadFromStorage, playerOnlyEmbed, preferServerClassroom],
   );
@@ -252,7 +240,7 @@ function ClassroomDetailPage() {
   }, [classroomId, loadClassroom, stop]);
 
   const pendingServerJobId =
-    embeddedCourseWorkspace &&
+    !playerOnlyEmbed &&
     syncStage?.id === classroomId &&
     hasPendingClassroomGeneration({
       stage: syncStage,
@@ -275,7 +263,7 @@ function ClassroomDetailPage() {
         return data.job?.status;
       },
       refresh: async (isCurrent) => {
-        await loadClassroom(isCurrent, true);
+        await loadClassroom(isCurrent, true, true);
         return !hasPendingClassroomGeneration(useStageStore.getState());
       },
     });
@@ -324,19 +312,38 @@ function ClassroomDetailPage() {
     if (!embeddedCourseWorkspace) return;
     const receive = (event: MessageEvent) => {
       const message = event.data;
-      if (event.source !== window.parent || event.origin !== location.origin || message?.channel !== 'classroom-video-flush' || message.classroomId !== classroomId) return;
+      if (
+        event.source !== window.parent ||
+        event.origin !== location.origin ||
+        message?.channel !== 'classroom-video-flush' ||
+        message.classroomId !== classroomId
+      )
+        return;
       void (async () => {
         try {
           if (loading || error) throw new Error('课件尚未加载完成');
           await flushStageSave();
           const state = useStageStore.getState();
+          if (
+            state.stage?.id === classroomId &&
+            state.stage.generationPlan?.serverJobId &&
+            !state.stage.generationPlan.complete &&
+            state.scenes.length > 0
+          ) {
+            // The background job has already saved these preview pages on the server.
+            window.parent.postMessage({ ...message, event: 'saved' }, location.origin);
+            return;
+          }
           if (!canSyncClassroomSnapshot(classroomId, state)) throw new Error('课件尚未完整生成');
           if (!snapshotSyncRef.current) throw new Error('课件同步尚未就绪');
           snapshotSyncRef.current.enqueue({ stage: state.stage, scenes: state.scenes });
           await snapshotSyncRef.current.drain();
           window.parent.postMessage({ ...message, event: 'saved' }, location.origin);
         } catch (e) {
-          window.parent.postMessage({ ...message, event: 'error', error: e instanceof Error ? e.message : String(e) }, location.origin);
+          window.parent.postMessage(
+            { ...message, event: 'error', error: e instanceof Error ? e.message : String(e) },
+            location.origin,
+          );
         }
       })();
     };

@@ -16,6 +16,10 @@ const log = createLogger('AudioPlayer');
  * endpoint must not pin a playback line indefinitely. */
 const LEGACY_URL_FETCH_TIMEOUT_MS = 15_000;
 
+export function audioSourceKey(id: string, url?: string): string {
+  return JSON.stringify([id, url ?? '']);
+}
+
 /** Bytes an audio id currently resolves to, pool first. Loaded lazily to keep
  * this module importable without the media graph. */
 async function resolveBytes(audioId: string): Promise<Blob | null> {
@@ -37,6 +41,16 @@ export class AudioPlayer {
   private volume: number = 1;
   private playbackRate: number = 1;
   private requestToken: number = 0;
+  private preparedAudio: ReadonlyMap<string, Blob> = new Map();
+
+  public setPreparedAudio(audio: ReadonlyMap<string, Blob>): void {
+    this.preparedAudio = audio;
+  }
+
+  public hasPreparedAudio(id: string, url?: string): boolean {
+    return this.preparedAudio.has(audioSourceKey(id, url));
+  }
+
   /** The object URL backing the current audio element, if any. */
   private blobUrl: string | null = null;
   /**
@@ -101,7 +115,8 @@ export class AudioPlayer {
     // A new play supersedes any in-flight legacy fetch of the previous one.
     this.abortLegacyFetch();
     try {
-      let blob = await resolveBytes(audioId);
+      let blob =
+        this.preparedAudio.get(audioSourceKey(audioId, legacyUrl)) ?? (await resolveBytes(audioId));
       if (requestToken !== this.requestToken) return false;
 
       let directUrl: string | undefined;

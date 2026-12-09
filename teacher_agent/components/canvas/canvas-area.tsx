@@ -118,7 +118,7 @@ export function CanvasArea({
           {/* Scene Content */}
           {currentScene && !whiteboardOpen && (
             <div className="absolute inset-0">
-              <SceneProvider>
+              <SceneProvider playbackContent={currentScene.content}>
                 <SceneRenderer scene={currentScene} mode={mode} studentPlayer={studentPlayer} />
               </SceneProvider>
             </div>

@@ -27,7 +27,11 @@ function notAllowedError(): Error {
   });
 }
 
-function buildEngine(play: ReturnType<typeof vi.fn>, callbacks: Record<string, unknown> = {}) {
+function buildEngine(
+  play: ReturnType<typeof vi.fn>,
+  callbacks: Record<string, unknown> = {},
+  hasPreparedAudio = false,
+) {
   const actionEngine = {
     execute: vi.fn(async () => {}),
     clearEffects: vi.fn(),
@@ -41,6 +45,7 @@ function buildEngine(play: ReturnType<typeof vi.fn>, callbacks: Record<string, u
     resume: vi.fn(),
     isPlaying: vi.fn(() => false),
     hasActiveAudio: vi.fn(() => false),
+    hasPreparedAudio: vi.fn(() => hasPreparedAudio),
   } as unknown as AudioPlayer;
   return new PlaybackEngine([speechScene()], actionEngine, audioPlayer, callbacks);
 }
@@ -48,6 +53,21 @@ function buildEngine(play: ReturnType<typeof vi.fn>, callbacks: Record<string, u
 const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
 describe('autoplay-blocked narration parking and recovery', () => {
+  it('keeps a prepared line parked if the browser cannot decode it', async () => {
+    const play = vi.fn().mockRejectedValueOnce(new Error('decode failed')).mockResolvedValue(true);
+    const onAudioBlocked = vi.fn();
+    const engine = buildEngine(play, { onAudioBlocked }, true);
+
+    engine.start();
+    await flush();
+    expect(onAudioBlocked).toHaveBeenCalledOnce();
+    expect(play).toHaveBeenCalledExactlyOnceWith('ast_line1', undefined);
+
+    engine.retryBlockedAudio();
+    await flush();
+    expect(play).toHaveBeenLastCalledWith('ast_line1', undefined);
+    engine.stop();
+  });
   it('parks on the blocked line and replays it after the unlock click', async () => {
     const play = vi
       .fn<(audioId: string, legacyUrl?: string) => Promise<boolean>>()

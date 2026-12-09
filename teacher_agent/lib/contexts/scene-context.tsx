@@ -60,9 +60,11 @@ export interface SceneDataController<T = unknown> {
 export function SceneProvider({
   children,
   controller,
+  playbackContent,
 }: {
   children: React.ReactNode;
   controller?: SceneDataController;
+  playbackContent?: Scene['content'];
 }) {
   // Subscribe to current scene
   const currentScene = useStageStore((state) => {
@@ -74,7 +76,9 @@ export function SceneProvider({
 
   const sceneId = controller ? controller.sceneId : currentScene?.id || '';
   const sceneType = controller ? controller.sceneType : currentScene?.type || 'slide';
-  const sceneData = controller ? controller.getSnapshot() : currentScene?.content || null;
+  const sceneData = controller
+    ? controller.getSnapshot()
+    : playbackContent ?? currentScene?.content ?? null;
 
   // Listeners for scene data changes
   const listenersRef = useRef(new Set<() => void>());

@@ -10,9 +10,9 @@ import {
   updateCourseJobIfPresent,
 } from './course-space-storage';
 import { publishCourseChannel } from './course-channel-publication';
-import { videoEnabled, preparedVideoForPublication, pinPublishedVideo } from './classroom-video';
+import { publishInteractiveClassroom } from './published-interactive-classroom';
 
-async function queuePublishedVideo(courseId: string, artifactId: string, classroomId?: string) {
+async function queuePublishedLessonKnowledge(courseId: string, artifactId: string, classroomId?: string) {
   if (!classroomId || process.env.PLATFORM_AUTH_ENABLED !== 'true') return;
   const result = await enqueuePublishedLessonKnowledge({
     baseUrl: `${(process.env.PLATFORM_AUTH_URL || '').replace(/\/$/, '')}/api/v1`,
@@ -20,7 +20,7 @@ async function queuePublishedVideo(courseId: string, artifactId: string, classro
     body: { course_id: courseId, artifact_id: artifactId },
     cache: 'no-store', signal: AbortSignal.timeout(10000),
   });
-  if (!result.response?.ok) throw new Error('视频已发布，但知识点准备任务登记失败，请再次点击发布重试');
+  if (!result.response?.ok) throw new Error('课件已发布，但知识点准备任务登记失败，请再次点击发布重试');
 }
 export type PublicationRequest = Omit<CoursePublicationPlacement, 'confirmedAt'> & {
   newLessonTitle?: string;
@@ -106,8 +106,6 @@ export async function publishCourseResource(
   }
   if (kind !== 'artifact' && input.resourceType === 'courseware')
     throw new Error('只有生成的互动课件可以发布为课件');
-  const videoVersion = videoEnabled() && artifact?.classroomId
-    ? await preparedVideoForPublication(artifact.classroomId) : undefined;
   const ensureStudentPublication = async () => {
     if (course.status === 'active') return;
     const latest = await readServerCourse(course.id);
@@ -124,9 +122,9 @@ export async function publishCourseResource(
       throw new Error('已确认发布的文件不能更改归属，请发布新版本');
     // Retry initialization if a previous publish saved the resource but failed
     // before creating the student package. Preserve the original publication id.
+    if (artifact?.classroomId) await publishInteractiveClassroom(artifact.classroomId);
     await ensureStudentPublication();
-    if (videoVersion && artifact?.classroomId) await pinPublishedVideo(artifact.classroomId, videoVersion);
-    if (artifact) await queuePublishedVideo(course.id, artifact.id, artifact.classroomId);
+    if (artifact) await queuePublishedLessonKnowledge(course.id, artifact.id, artifact.classroomId);
     return resource;
   }
   const now = Date.now();
@@ -222,6 +220,7 @@ export async function publishCourseResource(
     };
   });
   if (artifact) {
+    if (artifact.classroomId) await publishInteractiveClassroom(artifact.classroomId);
     const saved = await saveCourseArtifact({
       ...artifact,
       ...fields,
@@ -230,13 +229,12 @@ export async function publishCourseResource(
       approvedAt: artifact.approvedAt ?? now,
       activatedAt: now,
     });
-    if (videoVersion && artifact.classroomId) await pinPublishedVideo(artifact.classroomId, videoVersion);
     await updateCourseJobIfPresent(artifact.jobId, {
       status: 'approved',
       message: '教师已确认课时归属并发布',
     });
     await ensureStudentPublication();
-    await queuePublishedVideo(course.id, saved.id, saved.classroomId);
+    await queuePublishedLessonKnowledge(course.id, saved.id, saved.classroomId);
     return saved;
   }
   await ensureStudentPublication();

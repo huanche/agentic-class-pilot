@@ -518,26 +518,36 @@ export function applyClassroomStageAndScenes(
   const plan = stage.generationPlan?.version === 1 ? stage.generationPlan : undefined;
   const outlines = plan?.outlines ?? [];
   const generationComplete = plan?.complete ?? false;
-  useStageStore.setState((state) => ({
-    stage,
-    scenes: nextScenes,
-    currentSceneId:
-      state.stage?.id === stage.id && nextScenes.some((s) => s.id === state.currentSceneId)
-        ? state.currentSceneId
-        : (nextScenes[0]?.id ?? null),
-    chats: options.chats ?? [],
-    chatSnapshot: options.chatSnapshot ?? { sessions: [], restoreMarker: null },
-    outlines,
-    generationComplete,
-    generatingOutlines: generationComplete
-      ? []
-      : outlines.filter((outline) => !nextScenes.some((scene) => scene.order === outline.order)),
-    failedOutlines: [],
-    currentGeneratingOrder: undefined,
-    generationStatus: generationComplete ? 'completed' : 'idle',
-    generationEpoch: state.generationEpoch + 1,
-    mode: options.preserveMode && state.stage?.id === stage.id ? state.mode : 'playback',
-  }));
+  useStageStore.setState((state) => {
+    const previous =
+      options.preserveMode && state.stage?.id === stage.id
+        ? new Map(state.scenes.map((scene) => [scene.id, scene]))
+        : new Map<string, Scene>();
+    const stableScenes = nextScenes.map((scene) => {
+      const current = previous.get(scene.id);
+      return current && JSON.stringify(current) === JSON.stringify(scene) ? current : scene;
+    });
+    return {
+      stage,
+      scenes: stableScenes,
+      currentSceneId:
+        state.stage?.id === stage.id && nextScenes.some((s) => s.id === state.currentSceneId)
+          ? state.currentSceneId
+          : (nextScenes[0]?.id ?? null),
+      chats: options.chats ?? [],
+      chatSnapshot: options.chatSnapshot ?? { sessions: [], restoreMarker: null },
+      outlines,
+      generationComplete,
+      generatingOutlines: generationComplete
+        ? []
+        : outlines.filter((outline) => !nextScenes.some((scene) => scene.order === outline.order)),
+      failedOutlines: [],
+      currentGeneratingOrder: undefined,
+      generationStatus: generationComplete ? 'completed' : 'idle',
+      generationEpoch: state.generationEpoch + 1,
+      mode: options.preserveMode && state.stage?.id === stage.id ? state.mode : 'playback',
+    };
+  });
   if (options.persist !== false) {
     void useStageStore.getState().saveToStorage();
   }

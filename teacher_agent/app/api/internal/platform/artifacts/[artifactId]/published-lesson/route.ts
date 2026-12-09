@@ -1,5 +1,5 @@
 import { type NextRequest, NextResponse } from 'next/server';
-import { readClassroom } from '@/lib/server/classroom-storage';
+import { readStudentClassroom } from '@/lib/server/published-interactive-classroom';
 import { readCourseArtifact } from '@/lib/server/course-space-storage';
 import { classroomView, type ClassroomPayload } from '@/lib/server/platform-learning-projection';
 
@@ -33,7 +33,7 @@ export async function GET(
   if (!lessonId || !classroomId) {
     return NextResponse.json({ published: false, reason: 'not-a-lesson-video', lesson: null });
   }
-  const classroom = await readClassroom(classroomId);
+  const classroom = await readStudentClassroom(classroomId);
   if (!classroom) {
     return NextResponse.json({ published: false, reason: 'classroom-missing', lesson: null });
   }

@@ -12,7 +12,7 @@ vi.mock('@/lib/server/course-space-storage', () => ({
   readPublishedKnowledgePackage: storage.readPublishedKnowledgePackage,
   listStoredCourseArtifacts: storage.listStoredCourseArtifacts,
 }));
-vi.mock('@/lib/server/classroom-storage', () => ({ readClassroom: storage.readClassroom }));
+vi.mock('@/lib/server/published-interactive-classroom', () => ({ readStudentClassroom: storage.readClassroom }));
 
 import { GET } from '@/app/api/internal/platform/courses/[courseId]/published-content/route';
 

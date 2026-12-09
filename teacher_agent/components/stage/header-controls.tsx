@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import Link from 'next/link';
 import {
   Archive,
   Download,
@@ -310,6 +311,16 @@ export function HeaderControls({
                 </div>
               </div>
             </button>
+            {stage?.id && (
+              <Link
+                href={'/classroom-player/' + encodeURIComponent(stage.id) + '?export=mp4'}
+                onClick={() => setExportMenuOpen(false)}
+                className="flex w-full items-center gap-2.5 border-t px-4 py-2.5 text-left text-sm hover:bg-gray-100 dark:hover:bg-gray-700"
+              >
+                <Film className="size-4 shrink-0 text-gray-400" />
+                逐页导出 MP4
+              </Link>
+            )}
             {videoExportEnabled && (
               <button
                 onClick={() => {

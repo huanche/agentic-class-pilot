@@ -23,7 +23,6 @@ import { createCoursewarePerformance } from './courseware-performance';
 import { createOpenmaicCoursewareSteps, type OpenmaicContent } from './openmaic-courseware-steps';
 import { generateOpenmaicCourseware, type OpenmaicCheckpoint } from './openmaic-courseware-engine';
 import { getParallelTtsConcurrency } from './provider-config';
-import { prequeueClassroomPageVideo, prequeueClassroomVideo } from './classroom-video';
 import {
   generateTTSForClassroom,
   finalizeClassroomTtsAudio,
@@ -69,7 +68,6 @@ export async function executeOpenmaicCourseware(
   });
   let release: (() => void) | undefined;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
-  let earlyVideoWork: Promise<void> | undefined;
   let scenes: Scene[] = [];
   const check = async () => {
     signal.throwIfAborted();
@@ -306,23 +304,6 @@ export async function executeOpenmaicCourseware(
             controller.abort();
             signal.throwIfAborted();
           }
-          if (
-            stage.coursewareTrial &&
-            input.enableTTS &&
-            !hasDeferredMedia &&
-            scene.type === 'slide' &&
-            scenes.length < outlines.length &&
-            !earlyVideoWork
-          ) {
-            earlyVideoWork = prequeueClassroomPageVideo(
-              stage.id,
-              teacherId,
-              baseUrl,
-              scene.id,
-            ).finally(() => {
-              earlyVideoWork = undefined;
-            });
-          }
         },
         discard: async (scene) => {
           // A snapshot may have committed even if writing its artifact failed.
@@ -332,7 +313,6 @@ export async function executeOpenmaicCourseware(
         },
       },
     });
-    await earlyVideoWork;
     await check();
     if (hasDeferredMedia) {
       const mediaOutlines = outlines.map((outline) => ({
@@ -386,8 +366,6 @@ export async function executeOpenmaicCourseware(
       };
     });
     if ((await readCourseJob(jobId))?.status === 'review') {
-      if (input.enableTTS && scenes.some((scene) => scene.type === 'slide'))
-        await prequeueClassroomVideo(stage.id, teacherId, baseUrl);
       await Promise.all(
         outlines.map((outline) => fs.unlink(checkpointPath(outline.order)).catch(() => undefined)),
       );
@@ -425,7 +403,6 @@ export async function executeOpenmaicCourseware(
         : job,
     ).catch(() => undefined);
   } finally {
-    await earlyVideoWork;
     if (heartbeat) clearInterval(heartbeat);
     release?.();
     await mutateCourseJob(jobId, (job) =>

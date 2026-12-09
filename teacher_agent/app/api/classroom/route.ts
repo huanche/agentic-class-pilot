@@ -1,3 +1,4 @@
+import { readStudentClassroom } from '@/lib/server/published-interactive-classroom';
 import { type NextRequest } from 'next/server';
 import { randomUUID } from 'crypto';
 import { apiSuccess, apiError, API_ERROR_CODES } from '@/lib/server/api-response';
@@ -148,7 +149,10 @@ export async function GET(request: NextRequest) {
       });
     }
 
-    const classroom = await readClassroom(id);
+    const classroom =
+      request.headers.get('x-platform-role') === 'student'
+        ? await readStudentClassroom(id)
+        : await readClassroom(id);
     if (!classroom) {
       return apiError(API_ERROR_CODES.INVALID_REQUEST, 404, 'Classroom not found');
     }

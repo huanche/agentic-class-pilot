@@ -2,7 +2,6 @@ import { expandTrialCheckpoints, normalizeTrialOutlines } from '@/lib/generation
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { withGenerationRetry } from '@openmaic/generation';
-import { prequeueClassroomVideo } from './classroom-video';
 import { createLogger } from '@/lib/logger';
 import type { BackgroundCoursewareInput } from '@/lib/generation/background-courseware';
 import { isActiveCourseJob } from '@/lib/generation/background-courseware';
@@ -851,7 +850,6 @@ async function executeLegacy(
     await report('saving', '保存完整课件到课程文件夹', 98);
     // Finishing and cancelling use one lock: only one can win, and a cancelled
     // task never publishes a late artifact or switches back to completed.
-    let videoReadyToPrepare = false;
     await mutateCourseJob(jobId, async (job) => {
       if (!isActiveCourseJob(job.status)) return job;
       stage.generationPlan!.complete = true;
@@ -875,7 +873,6 @@ async function executeLegacy(
         createdAt: now,
         updatedAt: now,
       });
-      videoReadyToPrepare = true;
       return {
         ...job,
         status: 'review',
@@ -892,8 +889,6 @@ async function executeLegacy(
         },
       };
     });
-    if (videoReadyToPrepare && input.enableTTS && scenes.some((scene) => scene.type === 'slide'))
-      await prequeueClassroomVideo(stage.id, teacherId, baseUrl);
     await fs.unlink(inputFile(jobId)).catch(() => undefined);
   } catch (error) {
     if (pendingPage) await pendingPage.work; // Retain a usable predecessor checkpoint on a later-page failure.

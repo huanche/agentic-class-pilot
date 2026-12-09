@@ -1,5 +1,6 @@
 'use client';
 
+import Link from 'next/link';
 import { Sparkles } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import type { CourseArtifactJob } from '@/lib/course-space';
@@ -100,6 +101,15 @@ export function CourseJobProgress({
         </details>
       )}
       <div className="mt-6 flex flex-wrap gap-3">
+        {job?.backgroundGeneration && job.backgroundGeneration.completedPages > 0 && (
+          <Button asChild>
+            <Link
+              href={'/classroom-player/' + encodeURIComponent(job.backgroundGeneration.classroomId)}
+            >
+              预览已完成页面
+            </Link>
+          </Button>
+        )}
         {job?.backgroundGeneration && job.status === 'failed' && (
           <Button disabled={retrying} onClick={onRetry}>
             {retrying ? '正在提交重试…' : '重试未完成页面'}

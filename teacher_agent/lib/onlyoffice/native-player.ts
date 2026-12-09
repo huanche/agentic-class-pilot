@@ -22,13 +22,26 @@ export function registerNativeDriver(sceneId: string, driver: NativePptxDriver) 
     if (drivers.get(sceneId) === driver) drivers.delete(sceneId);
   };
 }
-export async function waitNativeDriver(sceneId: string): Promise<NativePptxDriver> {
+export async function waitNativeDriver(
+  sceneId: string,
+  signal?: AbortSignal,
+): Promise<NativePptxDriver> {
   const started = Date.now();
   while (!drivers.has(sceneId)) {
+    signal?.throwIfAborted();
     if (Date.now() - started > 30000) throw new Error('原稿播放器连接超时，请重新加载');
     await new Promise((resolve) => setTimeout(resolve, 40));
   }
   const driver = drivers.get(sceneId)!;
-  await driver.ready;
+  if (!signal) {
+    await driver.ready;
+    return driver;
+  }
+  signal.throwIfAborted();
+  await new Promise<void>((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+    driver.ready.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+  });
   return driver;
 }

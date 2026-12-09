@@ -12,6 +12,7 @@ const db = vi.hoisted(() => ({
   update: vi.fn(),
   save: vi.fn(),
   packageSave: vi.fn(),
+  publishInteractiveClassroom: vi.fn(),
   job: undefined as
     | undefined
     | { status: string; backgroundGeneration: { completedPages: number; totalPages: number } },
@@ -42,6 +43,9 @@ vi.mock('@/lib/server/course-space-storage', () => ({
     return item;
   },
 }));
+vi.mock('@/lib/server/published-interactive-classroom', () => ({
+  publishInteractiveClassroom: db.publishInteractiveClassroom,
+}));
 import { publishCourseResource } from '@/lib/server/course-resource-publication';
 const placement = (lessonId: string, week: number) => ({
   lessonId,
@@ -57,6 +61,7 @@ describe('explicit course publication binding', () => {
     expect(item.classPublicationId).toBeTruthy();
     expect(item.publicationPlacement?.lessonId).toBe('l1');
     expect(db.artifacts.a1.coursewareTrial).toBe(true);
+    expect(db.publishInteractiveClassroom).toHaveBeenCalledExactlyOnceWith('video-1');
   });
   afterEach(() => {
     vi.unstubAllEnvs();
@@ -69,6 +74,7 @@ describe('explicit course publication binding', () => {
     );
     expect(db.save).not.toHaveBeenCalled();
     expect(db.packageSave).not.toHaveBeenCalled();
+    expect(db.publishInteractiveClassroom).not.toHaveBeenCalled();
   });
   beforeEach(() => {
     vi.stubEnv('PLATFORM_AUTH_ENABLED', 'false');
@@ -149,14 +155,12 @@ describe('explicit course publication binding', () => {
     vi.stubEnv('PLATFORM_AUTH_ENABLED', 'true');
     vi.stubEnv('PLATFORM_AUTH_URL', 'http://platform.test');
     vi.stubEnv('PLATFORM_SERVICE_KEY', 'test-key');
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValue(
-        new Response(JSON.stringify({ lessonId: 'l1', videoRevision: 'v1' }), {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-        }),
-      );
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ lessonId: 'l1', videoRevision: 'v1' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
     vi.stubGlobal('fetch', fetchMock);
     await publishCourseResource('c', 'artifact', 'a1', placement('l1', 1));
     const request = fetchMock.mock.calls[0][0] as Request;

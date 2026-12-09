@@ -22,6 +22,7 @@ import { Header } from '@/components/header';
 import { CanvasArea } from '@/components/canvas/canvas-area';
 import { Roundtable } from '@/components/roundtable';
 import { PlaybackEngine, computePlaybackView, shouldAutoResumeLecture } from '@/lib/playback';
+import { preparePlaybackPage, type PreparedPlaybackPage } from '@/lib/playback/prepare-page';
 import type { EngineMode, TriggerEvent, Effect } from '@/lib/playback';
 import {
   canJumpWithinReconstructablePrefix,
@@ -50,6 +51,7 @@ import {
 } from '@/lib/playback/student-player-playlist';
 import type { AudioIndicatorState } from '@/components/roundtable/audio-indicator';
 import type { Action, DiscussionAction, SpeechAction } from '@/lib/types/action';
+import type { Scene } from '@/lib/types/stage';
 import { cn } from '@/lib/utils';
 import { ChatArea, type ChatAreaRef } from '@/components/chat/chat-area';
 import type { SessionCleanupPayload } from '@/components/chat/use-chat-sessions';
@@ -135,6 +137,14 @@ export const PlaybackChromeRoot = forwardRef<PlaybackChromeRootHandle, PlaybackC
     // True while the autoplay policy has playback parked on a line it refuses
     // to start without an in-frame gesture (student embed without controls).
     const [audioBlocked, setAudioBlocked] = useState(false);
+    const [bufferAttempt, setBufferAttempt] = useState(0);
+    const [bufferedPage, setBufferedPage] = useState<{
+      scene: Scene;
+      page?: PreparedPlaybackPage;
+      error?: string;
+    }>();
+    const activeBuffer = bufferedPage?.scene === currentScene ? bufferedPage : undefined;
+    const buffering = !!currentScene && !activeBuffer?.page;
     const [playbackCompleted, setPlaybackCompleted] = useState(false); // Distinguishes "never played" idle from "finished" idle
     const [lectureSpeech, setLectureSpeech] = useState<string | null>(null); // From PlaybackEngine (lecture)
     const [currentPlaybackActionIndex, setCurrentPlaybackActionIndex] = useState<number | null>(0);
@@ -638,6 +648,11 @@ export const PlaybackChromeRoot = forwardRef<PlaybackChromeRootHandle, PlaybackC
     // Initialize playback engine when scene changes
     useEffect(() => {
       let cancelled = false;
+      const bufferingController = new AbortController();
+      const audioPlayer = audioPlayerRef.current;
+      let prepared: PreparedPlaybackPage | undefined;
+      let thisEngine: PlaybackEngine | undefined;
+
       const initializeScene = async () => {
         const previousSceneId = activeSceneIdRef.current;
         if (previousSceneId && previousSceneId !== currentScene?.id) {
@@ -698,6 +713,27 @@ export const PlaybackChromeRoot = forwardRef<PlaybackChromeRootHandle, PlaybackC
           lectureSpeech:
             savedResumeAction?.type === 'speech' ? (savedResumeAction as SpeechAction).text : null,
         });
+
+        if (currentScene) {
+          setBufferedPage({ scene: currentScene });
+          try {
+            prepared = await preparePlaybackPage(stage, currentScene, bufferingController.signal);
+          } catch (error) {
+            if (!cancelled) {
+              setBufferedPage({
+                scene: currentScene,
+                error: error instanceof Error ? error.message : '本页缓冲失败，请重试',
+              });
+            }
+            return;
+          }
+          if (cancelled) {
+            prepared.release();
+            return;
+          }
+          audioPlayer.setPreparedAudio(prepared.audio);
+          setBufferedPage({ scene: currentScene, page: prepared });
+        }
 
         // A slide scene with no actions is still playable: the engine dwells on it
         // (see resolvePlaybackCursor) so a freshly inserted / emptied blank slide
@@ -927,6 +963,7 @@ export const PlaybackChromeRoot = forwardRef<PlaybackChromeRootHandle, PlaybackC
           },
         });
 
+        thisEngine = engine;
         engineRef.current = engine;
         activeSceneIdRef.current = currentScene.id;
 
@@ -943,7 +980,7 @@ export const PlaybackChromeRoot = forwardRef<PlaybackChromeRootHandle, PlaybackC
               lectureSessionIdRef.current = sessionId;
               lectureActionCounterRef.current = 0;
             }
-            engine.start();
+            if (!cancelled && engineRef.current === engine) engine.start();
           })();
         } else {
           // Load saved playback state and restore position (but never auto-play).
@@ -965,9 +1002,16 @@ export const PlaybackChromeRoot = forwardRef<PlaybackChromeRootHandle, PlaybackC
       void initializeScene();
       return () => {
         cancelled = true;
+        bufferingController.abort();
+        if (thisEngine && engineRef.current === thisEngine) {
+          thisEngine.stop();
+          engineRef.current = null;
+        }
+        audioPlayer.setPreparedAudio(new Map());
+        prepared?.release();
       };
-      // eslint-disable-next-line react-hooks/exhaustive-deps -- Only re-run when scene changes, functions are stable refs
-    }, [currentScene]);
+      // eslint-disable-next-line react-hooks/exhaustive-deps -- Only reload when the page changes or buffering is retried.
+    }, [currentScene, bufferAttempt]);
 
     // Cleanup on unmount
     useEffect(() => {
@@ -1483,7 +1527,27 @@ export const PlaybackChromeRoot = forwardRef<PlaybackChromeRootHandle, PlaybackC
               refuses to start without an in-frame gesture (student embeds
               have no other control to click). The click itself is the
               gesture; retryBlockedAudio() replays the parked line. */}
-            {audioBlocked && (
+            {buffering && (
+              <div className="absolute inset-0 z-40 grid place-items-center bg-background/95 p-4">
+                {activeBuffer?.error ? (
+                  <div role="alert" className="space-y-3 text-center text-sm">
+                    <p>{activeBuffer.error}</p>
+                    <button
+                      type="button"
+                      onClick={() => setBufferAttempt((value) => value + 1)}
+                      className="rounded-md border bg-background px-4 py-2"
+                    >
+                      重新加载本页
+                    </button>
+                  </div>
+                ) : (
+                  <p role="status" className="animate-pulse text-sm text-muted-foreground">
+                    正在缓冲本页画面和配音…
+                  </p>
+                )}
+              </div>
+            )}
+            {audioBlocked && !buffering && (
               <button
                 type="button"
                 onClick={() => engineRef.current?.retryBlockedAudio()}
@@ -1542,7 +1606,8 @@ export const PlaybackChromeRoot = forwardRef<PlaybackChromeRootHandle, PlaybackC
                 studentControlsTarget,
               )}
             <CanvasArea
-              currentScene={currentScene}
+              key={bufferAttempt}
+              currentScene={activeBuffer?.page?.scene ?? currentScene}
               studentPlayer={videoOnly}
               currentSceneIndex={currentSceneIndex}
               scenesCount={totalScenesCount}
@@ -1575,7 +1640,7 @@ export const PlaybackChromeRoot = forwardRef<PlaybackChromeRootHandle, PlaybackC
               }
               onStopDiscussion={handleStopDiscussion}
               onContinueDiscussion={handleContinueDiscussion}
-              hideToolbar={mode === 'playback' || (isPresenting && !controlsVisible)}
+              hideToolbar={(!videoOnly && mode === 'playback') || (isPresenting && !controlsVisible)}
               isPendingScene={isPendingScene}
               isCourseComplete={isCourseComplete}
               isGenerationFailed={
