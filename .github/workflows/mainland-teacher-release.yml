@@ -78,6 +78,7 @@ jobs:
           DIR=$(mktemp -d)
           trap 'rm -rf -- "$DIR"' EXIT
           export DOCKER_CONFIG="$DIR/docker"
+          export REGCTL_CONFIG="$DIR/regctl.json"
           mkdir -m 700 "$DOCKER_CONFIG"
           printf '%s' "$DOCKERHUB_TOKEN" | docker login docker.io -u "$DOCKERHUB_USERNAME" --password-stdin >/dev/null
           SOURCE="zmzm1443/agentic-teacher:$IMAGE_TAG"
@@ -99,10 +100,19 @@ jobs:
             -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519
             -o UserKnownHostsFile="$DIR/known_hosts" -o ConnectTimeout=15
             -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
-          push_tcr() {
-            local image="$1" attempt
+          # Upload long layers in bounded chunks. Monolithic Docker uploads have
+          # timed out repeatedly between the hosted runner and mainland TCR.
+          curl -fsSL --retry 3 --max-time 120 \
+            https://github.com/regclient/regclient/releases/download/v0.12.0/regctl-linux-amd64 \
+            -o "$DIR/regctl"
+          echo "5d29de7d03b04b50e03d7504bf57430d0d0cb434ffa126989b09960f1b0180e4  $DIR/regctl" |
+            sha256sum --check
+          chmod 700 "$DIR/regctl"
+          "$DIR/regctl" registry set ccr.ccs.tencentyun.com --blob-chunk 4194304 --blob-max 4194304
+          transfer_tcr() {
+            local attempt
             for attempt in 1 2 3; do
-              if timeout 1200s docker push "$image"; then return; fi
+              if timeout -k 30s 900s "$DIR/regctl" --verbosity info image "$@"; then return; fi
               [[ "$attempt" != 3 ]] || return 1
               sleep 10
             done
@@ -147,12 +157,13 @@ jobs:
                 --mount "type=bind,source=$PWD/$context/server.test.mjs,target=/app/native-player/server.test.mjs,readonly" \
                 "$image" --test /app/native-player/server.test.mjs
             fi
-            push_tcr "$image"
+            docker image save --output "$DIR/$service.tar" "$image"
+            transfer_tcr import "$image" "$DIR/$service.tar"
+            rm -f "$DIR/$service.tar"
             prepare "$media_tag" "$(docker image inspect -f '{{.Id}}' "$image")" teacher-media-prepare
           done
 
-          docker tag "$SOURCE" "$TARGET"
-          push_tcr "$TARGET"
+          transfer_tcr copy --platform linux/amd64 "$SOURCE" "$TARGET"
           prepare "$IMAGE_TAG" "$IMAGE_ID" teacher-prepare
           "${SSH[@]}" "agentic-ci@$SERVER_HOST" teacher-check
           if [[ "$AUTODEPLOY" != true ]]; then
