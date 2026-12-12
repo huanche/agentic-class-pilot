@@ -78,34 +78,53 @@ export default function StudentApp() {
   const messages = [...learning.messages, ...(extra && phase === "discussion" && learning.messages.length <= extra.count ? [extra] : [])];
   const postclassMessages = [...learning.postclassMessages, ...(extra && phase === "postclass" && learning.postclassMessages.length <= extra.count ? [extra] : [])];
   const showTopics = phase === "discussion" || (phase === "postclass" && (postclassStage === "remediation" || continuousDialogue));
-  const allGroups = typedFlow ? learning.questionGroups || [] : [];
+  const savedGroups = typedFlow ? learning.questionGroups || [] : [];
+  const streamingGroups = new Map(learning.streamingToolCards.filter(card => card.kind === "question_card" && card.group)
+    .map(card => [card.cardId, card.group]));
+  const groupsById = new Map([...savedGroups.map(group => [group.id, group]), ...streamingGroups]);
+  const allGroups = [...groupsById.values()];
   const postclassGroupIds = new Set(postclassMessages.map(message => message.cardId));
   const afterGroups = allGroups.filter(group => group.phase === "postclass" || group.active || postclassGroupIds.has(group.id));
   const afterGroupIds = new Set(afterGroups.map(group => group.id));
-  const groupsById = new Map(allGroups.map(group => [group.id, group]));
   const classroomItems = conversationTimeline(messages.filter(message => !message.phase?.startsWith("postclass-")),
     allGroups.filter(group => group.phase !== "postclass" && !(phase === "postclass" && afterGroupIds.has(group.id))));
   const afterItems = phase === "postclass"
     ? conversationTimeline(postclassMessages, afterGroups).map(item => ({ ...item, key: `after-${item.key}`, afterClass: true }))
     : [];
   const conversationItems = phase === "postclass" && !showTopics ? afterItems : [...classroomItems, ...afterItems];
-  const { sections: topicSections, active: activeTopic } = conversationTopics(conversationItems.map(item => ({
-    ...item, pointId: groupsById.get(item.message?.cardId)?.point_id,
-  })), learning);
-  const historyItems = conversationTimeline(messages, typedFlow ? learning.questionGroups || [] : []);
+  const streamFocus = learning.streamingToolCards.findLast(card => card.kind === "focus_moved");
+  const streamMastery = learning.streamingToolCards.filter(card => card.kind === "mastery_unlocked");
+  const topicItems = conversationItems.map(item => ({
+    ...item, pointId: item.message?.pointId || groupsById.get(item.message?.cardId)?.point_id,
+  }));
+  if (streamFocus?.toPointId) {
+    topicItems.push({ key: "streaming", pointId: streamFocus.toPointId, afterClass: phase === "postclass" });
+  }
+  const { sections: topicSections, active: activeTopic } = conversationTopics(topicItems, streamFocus
+    ? { ...learning, currentTaskPublic: { topicId: streamFocus.toPointId } } : learning);
+  const historyItems = conversationTimeline(messages, savedGroups);
   const [input, setInput] = useState("");
+  const [replyPending, setReplyPending] = useState(false);
+  const inputRef = useRef("");
+  const sendVersion = useRef(0);
   const draftKey = learning.userId && learning.sessionId
     ? `student_draft:${learning.userId}:${learning.sessionId}` : "";
   useEffect(() => {
-    try { setInput(draftKey ? localStorage.getItem(draftKey) || "" : ""); }
-    catch { setInput(""); }
+    sendVersion.current++;
+    try { inputRef.current = draftKey ? localStorage.getItem(draftKey) || "" : ""; }
+    catch { inputRef.current = ""; }
+    setInput(inputRef.current);
     setOptimistic(null);
+    setReplyPending(false);
   }, [draftKey]);
   function editInput(text) {
+    inputRef.current = text;
     setInput(text);
-    try { if (draftKey) localStorage.setItem(draftKey, text); } catch {}
+    try {
+      if (draftKey && text) localStorage.setItem(draftKey, text);
+      else if (draftKey) localStorage.removeItem(draftKey);
+    } catch {}
   }
-  const [replyPending, setReplyPending] = useState(false);
   const [localError, setError] = useState("");
   const error = localError || learning.error;
   const [replayError, setReplayError] = useState("");
@@ -185,8 +204,13 @@ export default function StudentApp() {
   }, [controller]);
 
   useEffect(() => {
-    if (["submit_answer", "postclass_answer", "ask_question"].includes(learning.pendingSubmission?.type)
-        && learning.pendingSubmission?.payload?.text) setInput(learning.pendingSubmission.payload.text);
+    const pending = learning.pendingSubmission;
+    if (!inputRef.current && pending?.status === "failed"
+        && ["submit_answer", "postclass_answer", "ask_question"].includes(pending.type)
+        && !pending.payload?.cardId && pending.payload?.text) {
+      inputRef.current = pending.payload.text;
+      setInput(inputRef.current);
+    }
   }, [learning.pendingSubmission?.commandId]);
 
   useEffect(() => {
@@ -313,24 +337,32 @@ export default function StudentApp() {
     event?.preventDefault();
     if (!input.trim() || busy || (dynamicFlow && !can(type)) || (phase === "discussion" && agentStage === "wrapup" && !reviewingCard && !continuousDialogue)) return;
     const text = input.trim();
-    setInput(""); setReplyPending(true); setError("");
+    const version = ++sendVersion.current;
+    editInput(""); setReplyPending(true); setError("");
     setOptimistic({ role: "student", text, screen: phase, sessionId: learning.sessionId,
       count: phase === "postclass" ? learning.postclassMessages.length : learning.messages.length });
-    try {
-      await controller.dispatch({ type, text });
-      try { if (draftKey) localStorage.removeItem(draftKey); } catch {}
+    try { await controller.dispatch({ type, text }); }
+    catch (err) {
+      if (version === sendVersion.current) {
+        if (!inputRef.current) editInput(text);
+        if (controller.getView().error !== err.message) setError(err.message);
+      }
+    } finally {
+      if (version === sendVersion.current) { setOptimistic(null); setReplyPending(false); }
     }
-    catch (err) { setInput(text); if (controller.getView().error !== err.message) setError(err.message); }
-    finally { setOptimistic(null); setReplyPending(false); }
   }
 
   async function stopStreaming() {
-    const result = await controller.stopStreaming?.();
-    if (result?.status === "cancelled" && result.restoredText && !input.trim()) {
-      setInput(result.restoredText);
-      try { if (draftKey) localStorage.setItem(draftKey, result.restoredText); } catch {}
+    const version = sendVersion.current;
+    setError("");
+    try {
+      const result = await controller.stopStreaming();
+      if (!result || version !== sendVersion.current) return;
+      if (result.status === "cancelled" && result.restoredText && !inputRef.current) editInput(result.restoredText);
+      setOptimistic(null); setReplyPending(false);
+    } catch (failure) {
+      if (version === sendVersion.current) setError(failure.message);
     }
-    setOptimistic(null); setReplyPending(false);
   }
 
   async function help(text) {
@@ -415,9 +447,10 @@ export default function StudentApp() {
             if (section === "reinforce" && !links && agentStage !== "reinforce" && phase !== "postclass") return null;
             return <section key={section}>
               <h3>{section === "recall" ? "逐点学习" : "补强未掌握点"}</h3>
-              {links ? <ul>{Array.from(links.values(), ({ title, anchor }) => <li key={anchor}>
+              {links ? <ul>{Array.from(links.values(), ({ topic, title, anchor }) => <li key={anchor}>
                 <button type="button" aria-current={selectedTopic === anchor ? "location" : undefined}
-                  onClick={() => jumpToTopic(anchor)}>{title}</button>
+                  onClick={() => jumpToTopic(anchor)}>{title}
+                  {streamMastery.some(card => card.pointId === topic) && <span> · 已点亮掌握要求</span>}</button>
               </li>)}</ul> : <p>有对应对话后会显示在这里</p>}
             </section>;
           })}
@@ -454,16 +487,26 @@ export default function StudentApp() {
               data-anchor={item.key} data-after-class={item.afterClass || undefined} tabIndex={-1}>
               <div className="msg__avatar">AI</div>
               <div className="msg__bubble question-group__bubble"><QuestionGroup group={item.group}
+                selectableWhileBusy={streamingGroups.has(item.group.id)}
                 busy={busy || item.group.active === false || (phase === "discussion" && agentStage === "wrapup" && !reviewingCard)}
                 onSubmit={submitCard} /></div>
             </div>)}
-            {(replyPending || streamingReply?.text || learning.streamingToolCards?.length) && <div className="msg msg--ai" role="status" aria-label="AI 正在回复"><div className="msg__avatar" aria-hidden="true">AI</div><div className="msg__bubble">{learning.streamingToolCards?.map((card, i) => <ToolMicroCard key={card.id || i} card={card} busy={busy} onSubmit={submitCard} />)}{streamingReply?.text ? <SafeMarkdown>{streamingReply.text}</SafeMarkdown> : <div className="typing" aria-hidden="true"><span /><span /><span /></div>}<DebugTraceDrawer enabled={learning.debugEnabled === true} traces={learning.debugTraces} /></div></div>}
+            {(replyPending || streamingReply) && <div className="msg msg--ai" data-anchor="streaming" role="status" aria-label="AI 正在回复" tabIndex={-1}>
+              <div className="msg__avatar" aria-hidden="true">AI</div>
+              <div className="msg__bubble">
+                {learning.streamingToolCards.filter(card => card.kind !== "question_card")
+                  .map((card, i) => <ToolMicroCard key={card.id || i} card={card} busy={busy} onSubmit={submitCard} />)}
+                {streamingReply?.text ? <SafeMarkdown>{streamingReply.text}</SafeMarkdown>
+                  : <div className="typing" aria-hidden="true"><span /><span /><span /></div>}
+              </div>
+            </div>}
           </div>
-          {!continuousDialogue && (((phase === "discussion" || (dynamicFlow && phase === "postclass")) && agentStage === "wrapup" && !reviewingCard) || (typedFlow && phase === "postclass" && postclassStage !== "remediation"))
+          <DebugTraceDrawer enabled={learning.debugEnabled === true} traces={learning.debugTraces} />
+          {!streamingReply && !continuousDialogue && (((phase === "discussion" || (dynamicFlow && phase === "postclass")) && agentStage === "wrapup" && !reviewingCard) || (typedFlow && phase === "postclass" && postclassStage !== "remediation"))
             ? <div className="conversation-complete" role="status"><strong>课堂对话已完成</strong><p>{typedFlow ? "点击下方按钮查看反馈，再选择回看或继续巩固。" : "点击下方按钮查看本课反馈。还想继续学习，可以在课后回看视频或与 AI 对话。"}</p></div>
             : <form className="composer" onSubmit={event => send(event)}>
               <textarea className="composer__input" ref={composerInput} rows={1} disabled={dynamicFlow && (paused || !can(phase === "postclass" ? "postclass_answer" : "submit_answer"))} value={input} onChange={(event) => editInput(event.target.value)} onKeyDown={handleComposerKeyDown} placeholder={phase === "postclass" && postclassStage === "open" ? "自由向 AI 提问…" : "说说你的理解，或提出问题…"} aria-label="输入复述或讨论" />
-              {busy && streamingReply ? <button className="composer__send" type="button" aria-label="停止" onClick={stopStreaming}>停止</button> : <button className="composer__send" type="submit" disabled={busy || !input.trim() || (dynamicFlow && !can(phase === "postclass" ? "postclass_answer" : "submit_answer"))} aria-label="发送">↑</button>}
+              {busy && streamingReply ? <button className="composer__send" type="button" aria-label="停止" disabled={learning.stopping} onClick={stopStreaming}>停止</button> : <button className="composer__send" type="submit" disabled={busy || !input.trim() || (dynamicFlow && !can(phase === "postclass" ? "postclass_answer" : "submit_answer"))} aria-label="发送">↑</button>}
             </form>}
           {dynamicFlow && <div className="conversation-actions" aria-label="学习操作">
             {allowedCommands.includes("request_help") && <><button className="btn btn--ghost" type="button" disabled={!can("request_help")} onClick={() => help("请给我一个提示。")}>给个提示</button><button className="btn btn--ghost" type="button" disabled={!can("request_help")} onClick={() => help("请举一个例子帮助我理解。")}>举个例子</button></>}

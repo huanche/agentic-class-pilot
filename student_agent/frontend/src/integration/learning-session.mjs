@@ -6,8 +6,7 @@ import { restoreStudentSession } from "./session-recovery.mjs";
 import { createSessionBrowser } from "./session-browser.mjs";
 import { requestSession } from "./session-http.mjs";
 
-const routes = { start_discussion: "discussion", finish: "end", continue_after_class: "postclass/start",
-  reset_lesson: "reset", retry_preparation: "prepare" };
+const routes = { finish: "end", reset_lesson: "reset", retry_preparation: "prepare" };
 
 export function createLearningSession({ request = requestSession, storage = () => globalThis.localStorage,
   setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = id => clearTimeout(id),
@@ -20,8 +19,8 @@ export function createLearningSession({ request = requestSession, storage = () =
   let errorVersion;
   let streamingReply = null;
   let activeStreamCommand = null;
-  let streamingText = "", streamingToolCards = [], debugEnabled = false, debugTraces = [];
-  let openingDiscussion = false;
+  let streamingToolCards = [], debugEnabled = false, debugTraces = [];
+  let streamScreen;
   let epoch = 0, abort = new AbortController(), timer, refreshInFlight;
   let stableLesson, stableLessonKey;
   let current = project();
@@ -35,17 +34,24 @@ export function createLearningSession({ request = requestSession, storage = () =
     const lessonKey = JSON.stringify([lesson, session?.videoRevision]);
     if (lessonKey === stableLessonKey) lesson = stableLesson;
     else { stableLesson = lesson; stableLessonKey = lessonKey; }
-    return { ...(session || {}), userId, screen: openingDiscussion && streamingReply?.text ? "discussion" : screen,
+    return { ...(session || {}), userId, screen: streamingReply && streamScreen ? streamScreen : screen,
       courses, course, lesson, platformUrl, busy, error, connectionError, streamingReply,
       messages: session?.messages || [], postclassMessages: session?.postclassMessages || [],
-      streamingText, streamingToolCards, debugEnabled, debugTraces,
+      streamingToolCards, debugEnabled, debugTraces, stopping: Boolean(activeStreamCommand?.stop),
       flowVersion: session?.flowVersion || "legacy_recall_v3",
       preparation: session?.preparation || "idle", allowedCommands: session?.allowedCommands || [] };
   }
   function emit() { current = project(); for (const listener of listeners) listener(current); }
   function stopTimer() { if (timer !== undefined) clearTimer(timer); timer = undefined; }
-  function clearStream() { streamingReply = null; streamingText = ""; streamingToolCards = []; debugTraces = []; openingDiscussion = false; }
-  function cancel() { stopTimer(); abort.abort(); abort = new AbortController(); epoch++; refreshInFlight = null; clearStream(); }
+  function clearStream() {
+    streamingReply = null; activeStreamCommand = null; streamScreen = undefined;
+    streamingToolCards = [];
+  }
+  function clearDebug() { debugEnabled = false; debugTraces = []; }
+  function cancel() {
+    stopTimer(); abort.abort(); abort = new AbortController(); epoch++;
+    refreshInFlight = null; clearStream(); clearDebug();
+  }
   function ticket() { return { epoch, signal: abort.signal }; }
   function valid(t) { return t.epoch === epoch && !t.signal.aborted; }
   function schedule(delay = pollMs) {
@@ -195,32 +201,37 @@ export function createLearningSession({ request = requestSession, storage = () =
     return operate(async t => {
       if (["start_discussion", "continue_after_class", "next_point", "previous_point",
         "submit_answer", "postclass_answer"].includes(type)) {
-        openingDiscussion = type === "start_discussion";
+        clearDebug();
+        streamScreen = type === "start_discussion" ? "discussion" : target;
         const payload = type === "continue_after_class" ? {} : type === "start_discussion" ? {} :
           ["next_point", "previous_point"].includes(type) ? { taskId: action.taskId ?? session.currentTaskId ?? session.currentTaskPublic?.taskId ?? null } :
           (action.cardId ? { text: "提交题卡作答", cardId: action.cardId, answers: action.answers, taskId: action.taskId ?? session.currentTaskId ?? session.currentTaskPublic?.taskId } : { text: action.text,
           ...((action.taskId ?? session.currentTaskId ?? session.currentTaskPublic?.taskId) ? { taskId: action.taskId ?? session.currentTaskId ?? session.currentTaskPublic?.taskId } : {}) });
-        return client.dispatch(sid, type, payload, {
-          signal: t.signal,
-          onStreamEvent({ event, data }) {
-            if (!valid(t)) return;
-            if (event === "accepted") {
-              const { commandId, stateVersion } = data;
-              debugEnabled = Boolean(data.debugEnabled); streamingText = ""; streamingToolCards = []; debugTraces = [];
-              streamingReply = { commandId, stateVersion, debugEnabled, text: "" };
-              activeStreamCommand = { sid, commandId, type, text: action.text || "" };
-            } else if (event === "text_delta" && streamingReply) {
-              streamingText += data.delta; streamingReply = { ...streamingReply, text: streamingText };
-            } else if (event === "tool_card" && data.card) {
-              if (!streamingToolCards.some(card => card.id && card.id === data.card.id)) streamingToolCards = [...streamingToolCards, data.card];
-            } else if (event === "debug_trace" && debugEnabled) {
-              debugTraces = [...debugTraces, data];
-            } else if (event === "completed") {
-              streamingText = ""; streamingToolCards = [];
-            } else return;
-            emit();
-          },
-        });
+        let active;
+        try {
+          return await client.dispatch(sid, type, payload, {
+            signal: t.signal,
+            onStreamEvent({ event, data }) {
+              if (!valid(t)) return;
+              if (event === "accepted") {
+                const { commandId, stateVersion } = data;
+                debugEnabled = data.debugEnabled === true;
+                streamingReply = { commandId, stateVersion, text: "" };
+                active = activeStreamCommand = { sid, commandId, text: action.text || "" };
+              } else if (event === "text_delta" && streamingReply) {
+                streamingReply = { ...streamingReply, text: streamingReply.text + data.delta };
+              } else if (event === "tool_card" && streamingReply && data.card) {
+                if (!streamingToolCards.some(card => card.id && card.id === data.card.id)) streamingToolCards = [...streamingToolCards, data.card];
+              } else if (event === "debug_trace" && streamingReply && debugEnabled) {
+                debugTraces = [...debugTraces, data];
+              } else return;
+              emit();
+            },
+          });
+        } finally {
+          // Keep the original operation busy until an in-flight stop has settled.
+          if (active?.stop) await active.stop.catch(() => {});
+        }
       }
       if (type === "replay") {
         let playable = current.lesson;
@@ -267,14 +278,32 @@ export function createLearningSession({ request = requestSession, storage = () =
 
   async function stopStreaming() {
     const active = activeStreamCommand;
-    if (!active || !session?.sessionId) return null;
-    const result = await client.abortCommand(active.sid, active.commandId);
-    if (result.sessionView) adopt(result.sessionView, ticket(), { preserveScreen: true });
-    activeStreamCommand = null;
-    clearStream();
-    busy = false;
+    if (!active) return null;
+    if (active.stop) return active.stop;
+    const t = ticket();
+    active.stop = (async () => {
+      try {
+        const result = await client.abortCommand(active.sid, active.commandId, { signal: t.signal });
+        if (!valid(t)) return null;
+        if (!result.sessionView || !["cancelled", "completed"].includes(result.status)) {
+          throw new Error("无法确认停止结果，请重试");
+        }
+        const target = result.status === "completed" ? streamScreen : undefined;
+        const debug = { enabled: debugEnabled, traces: debugTraces };
+        cancel(); // Invalidate the old dispatch and close its browser stream.
+        if (result.status === "completed") {
+          debugEnabled = debug.enabled;
+          debugTraces = debug.traces;
+        }
+        busy = false;
+        adopt(result.sessionView, ticket(), { target, preserveScreen: true });
+        return { ...result, restoredText: result.status === "cancelled" ? active.text : null };
+      } finally {
+        if (valid(t)) { delete active.stop; emit(); }
+      }
+    })();
     emit();
-    return result;
+    return active.stop;
   }
 
   return { initialize, loadLesson, dispatch, refresh, stop: stopStreaming, stopStreaming, getView: () => current,

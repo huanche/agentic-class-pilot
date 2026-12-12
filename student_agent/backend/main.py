@@ -1,14 +1,17 @@
 """Student classroom API with lesson-scoped streaming discussion."""
 from __future__ import annotations
 
+import asyncio
+import json
 import os
 import re
-import json
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Literal
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -22,9 +25,11 @@ from backend.infrastructure.persistence import RecordConflict
 from backend.internal_platform import router as internal_platform_router
 from backend.infrastructure.platform_identity import authenticate, current_identity, check_scope, session_scope, local_demo
 from backend.infrastructure import pi_runtime_client, commands
-import asyncio
+from backend.infrastructure.structured_logging import (
+    RequestLoggingMiddleware, log_state_changed, request_id_var, resolve_request_id, setup_logging,
+)
 
-_active_stream_tasks: set[asyncio.Task] = set()
+_active_stream_tasks: dict[tuple[str, str], asyncio.Task] = {}
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "frontend" / "out"
@@ -79,8 +84,7 @@ async def platform_session_boundary(request: Request, call_next):
             response.headers["X-Accel-Buffering"] = "no"
         return response
     except SessionError as error:
-        return JSONResponse({"detail": error.detail, "code": error.code},
-                            status_code=error.status_code, headers={"Cache-Control": "no-store"})
+        return await session_error(request, error)
     finally:
         if marker is not None:
             current_identity.reset(marker)
@@ -99,11 +103,20 @@ def preview_identity(request: Request):
 
 
 @app.exception_handler(SessionError)
-async def session_error(_request: Request, error: SessionError):
+async def session_error(request: Request, error: SessionError):
     content = {"detail": error.detail}
     if error.code:
         content["code"] = error.code
-    return JSONResponse(status_code=error.status_code, content=content)
+    if request.url.path.endswith(("/commands/stream", "/abort")):
+        content["requestId"] = request_id_var.get() or resolve_request_id(request.headers.get("X-Request-Id"))
+    return JSONResponse(status_code=error.status_code, content=content, headers={"Cache-Control": "no-store"})
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, error: RequestValidationError):
+    if request.url.path.endswith(("/commands/stream", "/abort")):
+        return await session_error(request, SessionError(422, "教学操作参数无效", code="INVALID_PAYLOAD"))
+    return await request_validation_exception_handler(request, error)
 
 
 class StartRequest(BaseModel):
@@ -239,11 +252,13 @@ async def stream_command(sid: str, body: CommandRequest, request: Request):
     if body.type not in command_runtime.STREAM_COMMANDS:
         raise SessionError(422, "invalid streaming command", code="INVALID_PAYLOAD")
     try:
-        context = command_runtime.authorize(sid, body.launch_token)
-        pi_runtime_client.runtime_client.ensure()
+        context = await asyncio.to_thread(command_runtime.authorize, sid, body.launch_token)
+        await asyncio.to_thread(pi_runtime_client.runtime_client.ensure)
         # This performs validation before headers are committed and reserves the lease.
-        claimed = commands.accept_and_claim(sid, body.model_dump(exclude={"launch_token", "course_id"}), context,
-                                             command_runtime.validate_stream)
+        claimed = await asyncio.to_thread(
+            commands.accept_and_claim, sid, body.model_dump(exclude={"launch_token", "course_id"}),
+            context, command_runtime.validate_stream,
+        )
     except RecordConflict as error:
         raise command_runtime.conflict(error) from error
     except SessionError:
@@ -253,63 +268,122 @@ async def stream_command(sid: str, body: CommandRequest, request: Request):
     command_id = body.commandId
     version = claimed["version"]
     debug = os.getenv("ENVIRONMENT", "development") != "production" and os.getenv("STUDENT_AGENT_DEBUG_TRACE", "").lower() in {"1", "true"}
-    headers = {"X-Session-Id": sid, "X-Command-Id": command_id, "X-Request-Id": request.headers.get("X-Request-Id") or str(__import__("uuid").uuid4())}
-
+    headers = {"X-Session-Id": sid, "X-Command-Id": command_id,
+               "X-Request-Id": request_id_var.get() or resolve_request_id(request.headers.get("X-Request-Id"))}
     queue: asyncio.Queue[str | None] = asyncio.Queue()
     token = claimed["token"]
-    async def pump():
-        heartbeat_interval = float(os.getenv("STUDENT_COMMAND_LEASE_HEARTBEAT_SECONDS", "30"))
-        async def heartbeat():
+
+    def emit(event, **data):
+        data["commandId"] = command_id
+        queue.put_nowait(f"event: {event}\ndata: " + json.dumps(data, ensure_ascii=False) + "\n\n")
+
+    async def read_result():
+        return await asyncio.to_thread(command_runtime.result, sid, command_id, body.launch_token)
+
+    def log_failure(step, error):
+        log_state_changed(level="error", outcome="failure", error_type=type(error).__name__, session_key=sid,
+                          detail={"job": "streamed_command", "step": step, "command_id": command_id})
+
+    def emit_terminal(receipt):
+        if receipt.get("status") == "cancelled":
+            emit("aborted", status="cancelled", sessionView=receipt["sessionView"])
+        elif receipt.get("status") == "completed":
+            emit("completed", appliedStateVersion=receipt["appliedStateVersion"], sessionView=receipt["sessionView"])
+        else:
+            return False
+        return True
+
+    async def fail(failure):
+        view = {}
+        try:
+            await asyncio.to_thread(commands.fail, sid, command_id, token, failure)
+        except Exception as error:
+            log_failure("write_failure", error)
+        try:
+            receipt = await read_result()
+            if emit_terminal(receipt):
+                return
+            view["sessionView"] = receipt["sessionView"]
+        except Exception as error:
+            log_failure("read_receipt", error)
+        emit("error", **failure, stateVersion=version, **view)
+
+    async def heartbeat():
+        try:
+            interval = float(os.getenv("STUDENT_COMMAND_LEASE_HEARTBEAT_SECONDS", "30"))
             while True:
-                await asyncio.sleep(heartbeat_interval)
-                await asyncio.to_thread(commands.renew, sid, command_id, token)
+                await asyncio.sleep(interval)
+                if not await asyncio.to_thread(commands.renew, sid, command_id, token):
+                    return
+        except Exception as error:
+            log_failure("renew_lease", error)
+
+    async def pump():
         heartbeat_task = asyncio.create_task(heartbeat())
         try:
-            runtime_payload, prepared = command_runtime.prepare_turn(sid, command_id, claimed, debug=debug)
+            runtime_payload, prepared = await asyncio.to_thread(
+                command_runtime.prepare_turn, sid, command_id, claimed, debug=debug,
+            )
             async for event, data in pi_runtime_client.runtime_client.events(runtime_payload, headers):
-                if event == "turn_aborted": event = "aborted"
                 if event == "turn_result":
-                    try:
-                        result = await asyncio.to_thread(commands.complete, sid, command_id, token, dict(prepared, **data.get("changes", {})))
-                    except RecordConflict:
-                        res = command_runtime.result(sid, command_id, body.launch_token)
-                        if res.get("status") == "cancelled":
-                            await queue.put("event: aborted\ndata: " + json.dumps({"commandId": command_id, "status": "cancelled", "sessionView": res["sessionView"]}, ensure_ascii=False) + "\n\n")
-                            return
-                        raise
-                    view = command_runtime.result(sid, command_id, body.launch_token)["sessionView"]
-                    await queue.put("event: completed\ndata: " + json.dumps({"commandId": command_id, "appliedStateVersion": result.get("stateVersion"), "sessionView": view}, ensure_ascii=False) + "\n\n")
+                    result = await asyncio.to_thread(
+                        commands.complete, sid, command_id, token, dict(prepared, **data["changes"]),
+                    )
+                    view = (await read_result())["sessionView"]
+                    emit("completed", appliedStateVersion=result["stateVersion"], sessionView=view)
                     return
-                elif event == "turn_error":
-                    failure = {"code": data.get("code", "MODEL_UNAVAILABLE"), "detail": data.get("detail", "runtime error"), "retryable": data.get("retryable", True)}
-                    await asyncio.to_thread(commands.fail, sid, command_id, token, failure)
-                    await queue.put("event: error\ndata: " + json.dumps({"commandId": command_id, **failure, "stateVersion": version, "sessionView": command_runtime.result(sid, command_id, body.launch_token)["sessionView"]}, ensure_ascii=False) + "\n\n")
+                if event == "turn_error":
+                    await fail(command_runtime.runtime_failure(data))
                     return
-                elif event in {"text_delta", "tool_card", "debug_trace", "aborted"} and (event != "debug_trace" or debug):
-                    data["commandId"] = command_id
-                    if event == "aborted":
-                        res = command_runtime.result(sid, command_id, body.launch_token)
-                        data = {"commandId": command_id, "status": res["status"], "sessionView": res["sessionView"]}
-                    await queue.put(f"event: {event}\ndata: " + json.dumps(data, ensure_ascii=False) + "\n\n")
-                    if event == "aborted":
+                if event == "turn_aborted":
+                    if emit_terminal(await read_result()):
                         return
+                    raise SessionError(503, "教学运行时已中断，请重试", code="MODEL_UNAVAILABLE")
+                if event in {"text_delta", "tool_card"} or (event == "debug_trace" and debug):
+                    emit(event, **data)
             raise SessionError(503, "教学运行时未返回结果", code="MODEL_UNAVAILABLE")
+        except asyncio.CancelledError:
+            try:
+                receipt = await read_result()
+            except Exception as error:
+                log_failure("read_cancel_receipt", error)
+                emit("error", **command_runtime.command_failure(error), stateVersion=version)
+                return
+            if not emit_terminal(receipt):
+                raise
         except Exception as error:
-            failure = {"code": getattr(error, "code", "MODEL_UNAVAILABLE"), "detail": str(error), "retryable": True}
-            try: commands.fail(sid, command_id, token, failure)
-            except Exception: pass
-            await queue.put("event: error\ndata: " + json.dumps({"commandId": command_id, **failure, "stateVersion": version}, ensure_ascii=False) + "\n\n")
+            if not isinstance(error, (SessionError, RecordConflict)):
+                log_failure("execute", error)
+            await fail(command_runtime.command_failure(error))
         finally:
             heartbeat_task.cancel()
             queue.put_nowait(None)
-    queue.put_nowait("event: accepted\ndata: " + json.dumps({"commandId": command_id, "stateVersion": version, "debugEnabled": debug}) + "\n\n")
-    task = asyncio.create_task(pump()); _active_stream_tasks.add(task); task.add_done_callback(_active_stream_tasks.discard)
+            with suppress(asyncio.CancelledError):
+                await heartbeat_task
+
+    emit("accepted", stateVersion=version, debugEnabled=debug)
+    key = (sid, command_id)
+    task = asyncio.create_task(pump())
+    _active_stream_tasks[key] = task
+
+    def forget(finished):
+        if _active_stream_tasks.get(key) is finished:
+            _active_stream_tasks.pop(key)
+        if not finished.cancelled() and finished.exception() is not None:
+            log_failure("stream_task", finished.exception())
+
+    task.add_done_callback(forget)
+
     async def events():
         while True:
             item = await queue.get()
-            if item is None: break
+            if item is None:
+                break
             yield item
-    return StreamingResponse(events(), media_type="text/event-stream", headers={"Cache-Control": "no-store, no-cache, no-transform", "X-Accel-Buffering": "no", "X-Session-Id": sid, "X-Command-Id": command_id, "X-Request-Id": headers["X-Request-Id"]})
+    return StreamingResponse(events(), media_type="text/event-stream", headers={
+        "Cache-Control": "no-store, no-cache, no-transform", "X-Accel-Buffering": "no",
+        "X-Session-Id": sid, "X-Command-Id": command_id,
+    })
 
 
 def command_response(result):
@@ -323,18 +397,31 @@ def command_status(sid: str, command_id: str, body: StartRequest):
 
 
 @app.post("/api/session/{sid}/commands/{command_id}/abort")
-async def abort_command(sid: str, command_id: str, body: AbortCommandRequest | None = None):
+async def abort_command(sid: str, command_id: str, request: Request, body: AbortCommandRequest | None = None):
     launch_token = body.launch_token if body else ""
     try:
-        command_runtime.authorize(sid, launch_token)
-        outcome = commands.cancel(sid, command_id)
+        await asyncio.to_thread(command_runtime.authorize, sid, launch_token)
+        outcome = await asyncio.to_thread(commands.cancel, sid, command_id)
         if outcome is None:
             raise SessionError(404, "command not found", code="COMMAND_NOT_FOUND")
         if outcome["status"] == "cancelled":
-            await pi_runtime_client.runtime_client.abort(command_id, {"X-Session-Id": sid, "X-Command-Id": command_id})
-        return command_runtime.result(sid, command_id, launch_token)
+            headers = {"X-Session-Id": sid, "X-Command-Id": command_id,
+                       "X-Request-Id": request_id_var.get() or resolve_request_id(request.headers.get("X-Request-Id"))}
+            try:
+                await pi_runtime_client.runtime_client.abort(command_id, headers)
+            finally:
+                task = _active_stream_tasks.pop((sid, command_id), None)
+                if task:
+                    task.cancel()
+        return await asyncio.to_thread(command_runtime.result, sid, command_id, launch_token)
     except RecordConflict as error:
         raise command_runtime.conflict(error) from error
+    except SessionError:
+        raise
+    except Exception as error:
+        log_state_changed(level="error", outcome="failure", error_type=type(error).__name__, session_key=sid,
+                          detail={"job": "streamed_command", "step": "cancel", "command_id": command_id})
+        raise SessionError(503, "学习记录暂不可用，请稍后重试", code="STORAGE_UNAVAILABLE") from error
 
 
 @app.post("/api/session/{sid}/learning-records")
@@ -408,11 +495,6 @@ def index():
     return FileResponse(OUT / "index.html")
 
 
-# structured request logging — added last so it wraps everything (outermost)
-from backend.infrastructure.structured_logging import (  # noqa: E402
-    RequestLoggingMiddleware,
-    setup_logging,
-)
-
+# Structured request logging wraps the session boundary.
 setup_logging()
 app.add_middleware(RequestLoggingMiddleware)

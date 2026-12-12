@@ -1,7 +1,91 @@
-export function validateGroup(payload:any,point:any,track=true){if(!payload||!Array.isArray(payload.questions)||payload.questions.length<1||payload.questions.length>4)throw Error('group must contain one to four questions');const allowed=new Set((point.requirements||[]).map((r:any)=>r.id));const qs=payload.questions.map((q:any,i:number)=>{if(typeof q.prompt!=='string'||!q.prompt.trim()||typeof q.explanation!=='string'||!q.explanation.trim())throw Error('prompt and explanation required');if(!Array.isArray(q.options)||q.options.length<2||q.options.length>4||q.options.some((x:any)=>typeof x!=='string'||!x.trim())||new Set(q.options.map((x:string)=>x.trim())).size!==q.options.length)throw Error('options must be unique');if(!Number.isInteger(q.answer)||q.answer<0||q.answer>=q.options.length)throw Error('invalid answer');const x:any={id:`q${i+1}`,prompt:q.prompt.trim(),options:q.options.map((x:string)=>x.trim()),answer:q.answer,explanation:q.explanation.trim()};if(track){if(!Array.isArray(q.target_ids)||!q.target_ids.length||new Set(q.target_ids).size!==q.target_ids.length||q.target_ids.some((x:any)=>!allowed.has(x)))throw Error('invalid target_ids');x.target_ids=[...q.target_ids];}return x;});return {id:crypto.randomUUID().replaceAll('-',''),point_id:point.id,questions:qs,results:{}};}
-export function prepareGroup(payload:any,point:any,opts:any={}){const g=validateGroup(payload,point,opts.track_requirements!==false);for(const q of g.questions){const order=q.options.map((_:any,i:number)=>i).sort(()=>Math.random()-.5);q.answer=order.indexOf(q.answer);q.options=order.map((i:number)=>q.options[i]);}return g;}
-export function publicGroup(g:any){return {id:g.id,point_id:g.point_id,phase:g.phase,questions:g.questions.map((q:any)=>({id:q.id,prompt:q.prompt,options:[...q.options]})),results:structuredClone(g.results||{})};}
-export function grade(group:any,answers:any){if(!answers||typeof answers!=='object'||!Object.keys(answers).length)throw Error('select at least one answer');const out=structuredClone(group);for(const [id,c] of Object.entries(answers) as [string,any][]){const q=out.questions.find((x:any)=>x.id===id);if(!q||out.results[id])throw Error('question missing or already submitted');if(!Number.isInteger(c)||c<0||c>=q.options.length)throw Error('invalid option');out.results[id]={choice:c,correct:c===q.answer,answer:q.answer,explanation:q.explanation};}return out;}
+import { randomInt, randomUUID } from 'node:crypto';
 
+type CardPoint = { id: string; requirements: { id: string; status?: string }[] };
+type Question = { id: string; prompt: string; options: string[]; answer: number; explanation: string; target_ids?: string[] };
+export type QuestionResult = { choice: number; correct: boolean; answer: number; explanation: string };
+export type QuestionGroup = {
+  id: string; point_id: string; phase?: 'discussion' | 'postclass'; questions: Question[];
+  results: Record<string, QuestionResult>; assisted?: boolean; assisted_question_ids?: string[];
+  last_submission_sequence?: number;
+};
 
-export const prepare_group=prepareGroup; export const public_group=publicGroup; export const validate_group=validateGroup;
+type QuestionInput = Omit<Question, 'id'>;
+
+export function validateGroup(payload: { questions: QuestionInput[] }, point: CardPoint, track = true): QuestionGroup {
+  if (!Array.isArray(payload?.questions) || payload.questions.length < 1 || payload.questions.length > 4) {
+    throw new Error('题组须包含一至四题');
+  }
+  const allowed = new Set(point.requirements.map((item) => item.id));
+  const questions = payload.questions.map((question, index) => {
+    const { prompt, options, explanation, answer, target_ids: targets } = question;
+    if (!prompt?.trim() || !explanation?.trim()) throw new Error('题目和解析不能为空');
+    if (!Array.isArray(options) || options.length < 2 || options.length > 4 ||
+        options.some((option) => typeof option !== 'string' || !option.trim()) ||
+        new Set(options.map((option) => option.trim())).size !== options.length) {
+      throw new Error('选项须为二至四个不同的非空文本');
+    }
+    if (!Number.isInteger(answer) || answer < 0 || answer >= options.length) {
+      throw new Error('正确选项索引无效');
+    }
+    const validated: Question = {
+      id: 'q' + (index + 1), prompt: prompt.trim(), options: options.map((option) => option.trim()),
+      answer, explanation: explanation.trim(),
+    };
+    if (track) {
+      if (!Array.isArray(targets) || !targets.length || new Set(targets).size !== targets.length ||
+          targets.some((id) => !allowed.has(id))) {
+        throw new Error('题目必须关联当前知识点的有效要求');
+      }
+      validated.target_ids = [...targets];
+    }
+    return validated;
+  });
+  return { id: randomUUID().replaceAll('-', ''), point_id: point.id, questions, results: {} };
+}
+
+export function prepareGroup(
+  payload: { questions: QuestionInput[] }, point: CardPoint, options: { track_requirements?: boolean } = {},
+) {
+  const track = options.track_requirements !== false;
+  const group = validateGroup(payload, point, track);
+  const confirmed = new Set(point.requirements.filter((item) => item.status === 'demonstrated').map((item) => item.id));
+  for (const question of group.questions) {
+    if (track && question.target_ids?.some((id) => confirmed.has(id))) throw new Error('题目引用了已确认的要求');
+    const order = question.options.map((_, index) => index);
+    for (let index = order.length - 1; index > 0; index--) {
+      const chosen = randomInt(index + 1);
+      [order[index], order[chosen]] = [order[chosen], order[index]];
+    }
+    question.answer = order.indexOf(question.answer);
+    question.options = order.map((index) => question.options[index]);
+  }
+  return group;
+}
+
+export function publicGroup(group: QuestionGroup) {
+  const results: Record<string, QuestionResult> = {};
+  for (const question of group.questions) {
+    if (Object.hasOwn(group.results, question.id)) results[question.id] = structuredClone(group.results[question.id]);
+  }
+  return {
+    id: group.id, point_id: group.point_id, phase: group.phase ?? null,
+    questions: group.questions.map(({ id, prompt, options }) => ({ id, prompt, options: [...options] })),
+    results,
+  };
+}
+
+export function grade(group: QuestionGroup, answers: Record<string, number>) {
+  if (!answers || typeof answers !== 'object' || Array.isArray(answers) || !Object.keys(answers).length) {
+    throw new Error('请选择至少一个答案');
+  }
+  const result = structuredClone(group);
+  for (const [id, choice] of Object.entries(answers)) {
+    const question = result.questions.find((item) => item.id === id);
+    if (!question || Object.hasOwn(result.results, id)) throw new Error('题目不存在或已经提交');
+    if (!Number.isInteger(choice) || choice < 0 || choice >= question.options.length) throw new Error('选项无效');
+    result.results[id] = { choice, correct: choice === question.answer, answer: question.answer, explanation: question.explanation };
+  }
+  return result;
+}
+
+export { prepareGroup as prepare_group, publicGroup as public_group, validateGroup as validate_group };

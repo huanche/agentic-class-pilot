@@ -42,24 +42,35 @@ fi
 OLD_SHA=$(git rev-parse HEAD)
 test -s "$TARBALL" || { echo "FATAL: frontend tarball missing: $TARBALL"; exit 1; }
 UPDATED=false
+KEEP_STAGE=false
 STAGE=$(mktemp -d "$STUDENT/.deploy-stage.XXXXXX")
-BACKUP="$FRONTEND_DIR.bak-$(date +%Y%m%d%H%M%S)"
-trap 'rm -rf -- "$STAGE"' EXIT
+BACKUP="$FRONTEND_DIR.bak-$(date +%Y%m%d%H%M%S)-${STAGE##*.}"
+cleanup() {
+  if [ "$KEEP_STAGE" = true ]; then
+    echo "WARNING: rollback artifacts retained at $STAGE"
+  else
+    rm -rf -- "$STAGE"
+  fi
+}
+trap cleanup EXIT
 
 restore_artifact() {
   local destination=$1 replacement=$2 backup=$3
-  if [ ! -e "$replacement" ]; then rm -rf -- "$destination"; fi
+  if [ ! -e "$replacement" ]; then rm -rf -- "$destination" || return 1; fi
   if [ -e "$backup" ]; then mv -- "$backup" "$destination"; fi
 }
 
 rollback() {
+  trap - ERR
   if [ "$UPDATED" = true ]; then
-    git reset --hard "$OLD_SHA"
+    KEEP_STAGE=true
+    git reset --hard "$OLD_SHA" || return 1
     if [ -d "$STAGE/ready" ]; then
-      restore_artifact "$FRONTEND_DIR" "$STAGE/frontend" "$BACKUP"
-      restore_artifact "$PI_RUNTIME/dist" "$STAGE/pi/dist" "$STAGE/previous-dist"
-      restore_artifact "$PI_RUNTIME/node_modules" "$STAGE/pi/node_modules" "$STAGE/previous-node_modules"
+      restore_artifact "$FRONTEND_DIR" "$STAGE/frontend" "$BACKUP" || return 1
+      restore_artifact "$PI_RUNTIME/dist" "$STAGE/pi/dist" "$STAGE/previous-dist" || return 1
+      restore_artifact "$PI_RUNTIME/node_modules" "$STAGE/pi/node_modules" "$STAGE/previous-node_modules" || return 1
     fi
+    KEEP_STAGE=false
     if [ -f "$STUDENT/backend/requirements.txt" ]; then
       "$VENV/bin/python" -m pip install -r "$STUDENT/backend/requirements.txt" || true
     fi
@@ -92,7 +103,6 @@ mv "$STAGE/frontend" "$FRONTEND_DIR"
 if ! sudo -n systemctl restart "$SERVICE" || ! wait_healthy; then
   echo "DEPLOY FAILED — restoring $OLD_SHA"
   rollback
-  trap - ERR
   exit 1
 fi
 

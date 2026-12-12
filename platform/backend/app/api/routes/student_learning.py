@@ -1,19 +1,22 @@
 """Explicit Cookie BFF routes. Mounted at /api/session, outside /api/v1."""
 import re
 import uuid
-import httpx
 from typing import Annotated
 
+import httpx
+from anyio import CancelScope
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
+from starlette.concurrency import run_in_threadpool
+from starlette.types import Receive, Scope, Send
 
+from app.api.deps import SessionDep
 from app.core.config import settings
 from app.services import student_learning_gateway as gateway
 from app.services.browser_learning_auth import BrowserStudent, browser_student, reject
 from app.services.browser_sessions import COOKIE_NAME, digest
-from app.api.deps import SessionDep
 
 router = APIRouter(prefix="/api/session", tags=["student-learning"])
 Identity = Annotated[BrowserStudent, Depends(browser_student)]
@@ -60,8 +63,7 @@ def platform_entry():
                         "demoEnabled": False, "authProtocol": "platform-cookie-v1"}, uuid.uuid4().hex)
 
 
-async def forward(request: Request, user: BrowserStudent, sid: str | None = None):
-    from starlette.concurrency import run_in_threadpool
+async def browser_body(request: Request) -> dict:
     try:
         body = await request.json() if request.method == "POST" and await request.body() else {}
     except (ValueError, UnicodeError) as error:
@@ -72,18 +74,36 @@ async def forward(request: Request, user: BrowserStudent, sid: str | None = None
         raise reject(426, "CLIENT_RELOAD_REQUIRED", "课堂已更新，请刷新页面")
     if any(key in body for key in ("userId", "user_id", "role", "isAdmin")):
         raise reject(422, "INVALID_PAYLOAD", "请求参数无效")
-    request_id = uuid.uuid4().hex
-    course_id = str(body.get("course_id") or "")
-    if sid:
-        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", sid):
-            raise reject(404, "LEARNING_RECORD_NOT_FOUND", "学习记录不存在")
-        status, scope = await gateway.student_request("GET",
-            f"/api/internal/platform/sessions/{sid}/scope", user, request_id=request_id)
-        if status != 200:
-            return result(status, scope, request_id)
-        course_id = str(scope.get("courseId") or "")
+    return body
+
+
+async def authorized_course(sid: str, user: BrowserStudent, request_id: str) -> str | JSONResponse:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", sid):
+        raise reject(404, "LEARNING_RECORD_NOT_FOUND", "学习记录不存在")
+    status, scope = await gateway.student_request(
+        "GET", f"/api/internal/platform/sessions/{sid}/scope", user, request_id=request_id,
+    )
+    if status != 200:
+        return result(status, scope, request_id)
+    course_id = str(scope.get("courseId") or "")
     await run_in_threadpool(gateway.course_access, user, course_id)
+    return course_id
+
+
+async def forward(request: Request, user: BrowserStudent, sid: str | None = None):
+    body = await browser_body(request)
     path = request.url.path
+    is_abort = path.endswith("/abort")
+    if is_abort and body:
+        raise reject(422, "INVALID_PAYLOAD", "请求参数无效")
+    request_id = uuid.uuid4().hex
+    if sid:
+        course_id = await authorized_course(sid, user, request_id)
+        if isinstance(course_id, JSONResponse):
+            return course_id
+    else:
+        course_id = str(body.get("course_id") or "")
+        await run_in_threadpool(gateway.course_access, user, course_id)
     reset_path = f"/api/session/{sid}/reset"
     commands_path = f"/api/session/{sid}/commands"
     if path == commands_path and body.get("type") == "reset_lesson":
@@ -93,7 +113,7 @@ async def forward(request: Request, user: BrowserStudent, sid: str | None = None
         path = reset_path
     status, data = await gateway.student_request(request.method,
         path, user, course_id, body if request.method == "POST" else None,
-        command=path.endswith(("/commands", "/reset")), request_id=request_id)
+        command=is_abort or path.endswith(("/commands", "/reset")), request_id=request_id)
     detail = data.get("detail")
     code = detail.get("code") if isinstance(detail, dict) else data.get("code")
     if path == reset_path and status == 410 and code == "LEGACY_ENDPOINT_DISABLED":
@@ -125,76 +145,52 @@ async def session_request(sid: str, request: Request, user: Identity):
     return await forward(request, user, sid)
 
 
+class StudentEventStream(StreamingResponse):
+    def __init__(self, upstream: httpx.Response, request_id: str):
+        self.upstream = upstream
+        super().__init__(upstream.aiter_bytes(), media_type="text/event-stream", headers={
+            "Cache-Control": "no-store, no-cache, no-transform",
+            "X-Accel-Buffering": "no",
+            "X-Request-Id": request_id,
+        })
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with CancelScope(shield=True):
+                await self.upstream.aclose()
+
+
 @router.post("/{sid}/commands/stream", name="stream_command")
 async def stream_command(sid: str, request: Request, user: Identity):
     """Validate the browser request before opening the long-lived SSE upstream."""
-    from starlette.concurrency import run_in_threadpool
-    try:
-        body = await request.json()
-    except (ValueError, UnicodeError) as error:
-        raise reject(422, "INVALID_PAYLOAD", "请求参数无效") from error
-    if not isinstance(body, dict):
-        raise reject(422, "INVALID_PAYLOAD", "请求参数无效")
-    if "launch_token" in body or any(key in body for key in ("userId", "user_id", "role", "isAdmin")):
-        raise reject(422 if "launch_token" not in body else 426,
-                     "INVALID_PAYLOAD" if "launch_token" not in body else "CLIENT_RELOAD_REQUIRED",
-                     "请求参数无效" if "launch_token" not in body else "课堂已更新，请刷新页面")
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", sid):
-        raise reject(404, "LEARNING_RECORD_NOT_FOUND", "学习记录不存在")
+    body = await browser_body(request)
     request_id = uuid.uuid4().hex
-    status, scope = await gateway.student_request("GET",
-        f"/api/internal/platform/sessions/{sid}/scope", user, request_id=request_id)
-    if status != 200:
-        return result(status, scope, request_id)
-    course_id = str(scope.get("courseId") or "")
-    await run_in_threadpool(gateway.course_access, user, course_id)
-    upstream = await gateway.student_stream("POST", f"/api/session/{sid}/commands/stream", user,
-                                            course_id, body, request_id=request_id)
-    if upstream.status_code != 200:
-        try:
-            await upstream.aread()
-            data = upstream.json()
-        except (httpx.HTTPError, ValueError):
-            data = {"detail": "课程服务暂不可用"}
-        finally:
+    course_id = await authorized_course(sid, user, request_id)
+    if isinstance(course_id, JSONResponse):
+        return course_id
+    upstream = await gateway.student_stream(
+        "POST", f"/api/session/{sid}/commands/stream", user, course_id, body, request_id=request_id,
+    )
+    if upstream.status_code == 200:
+        return StudentEventStream(upstream, request_id)
+    try:
+        await upstream.aread()
+        data = upstream.json()
+    except (httpx.HTTPError, ValueError):
+        data = {"detail": "课程服务暂不可用"}
+    finally:
+        with CancelScope(shield=True):
             await upstream.aclose()
-        return result(upstream.status_code, data if isinstance(data, dict) else {}, request_id)
-
-    async def chunks():
-        try:
-            async for chunk in upstream.aiter_bytes():
-                if chunk:
-                    yield chunk
-        finally:
-            await upstream.aclose()
-
-    return StreamingResponse(chunks(), media_type="text/event-stream",
-        headers={"Cache-Control": "no-store, no-cache, no-transform",
-                 "X-Accel-Buffering": "no", "X-Request-Id": request_id})
+    return result(upstream.status_code, data if isinstance(data, dict) else {}, request_id)
 
 
 @router.post("/{sid}/commands/{command_id}/abort", name="abort_command")
 async def abort_command(sid: str, command_id: str, request: Request, user: Identity):
-    from starlette.concurrency import run_in_threadpool
-    try:
-        body = await request.json() if await request.body() else {}
-    except (ValueError, UnicodeError) as error:
-        raise reject(422, "INVALID_PAYLOAD", "请求参数无效") from error
-    if not isinstance(body, dict) or body != {}:
-        raise reject(422, "INVALID_PAYLOAD", "请求参数无效")
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", sid) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", command_id):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", command_id):
         raise reject(404, "LEARNING_RECORD_NOT_FOUND", "学习记录不存在")
-    request_id = uuid.uuid4().hex
-    status, scope = await gateway.student_request("GET",
-        f"/api/internal/platform/sessions/{sid}/scope", user, request_id=request_id)
-    if status != 200:
-        return result(status, scope, request_id)
-    course_id = str(scope.get("courseId") or "")
-    await run_in_threadpool(gateway.course_access, user, course_id)
-    status, data = await gateway.student_request("POST",
-        f"/api/session/{sid}/commands/{command_id}/abort", user, course_id, {},
-        command=True, request_id=request_id)
-    return result(status, data, request_id)
+    return await forward(request, user, sid)
 
 
 @router.post("/{sid}/begin/{lesson_id}")

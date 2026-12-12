@@ -28,6 +28,28 @@ def conflict(error: RecordConflict) -> SessionError:
     return SessionError(status, str(error), code=error.code)
 
 
+def command_failure(error):
+    if isinstance(error, RecordConflict):
+        error = conflict(error)
+    if isinstance(error, SessionError):
+        return {"code": error.code or "MODEL_UNAVAILABLE", "detail": error.detail,
+                "retryable": error.status_code >= 500}
+    return {"code": "STORAGE_UNAVAILABLE", "detail": "保存学习记录失败，请稍后重试", "retryable": True}
+
+
+def runtime_failure(data):
+    details = {
+        "MODEL_TIMEOUT": "课堂导师响应超时，请重试",
+        "INVALID_ACTION": "当前阶段不允许此操作，请刷新学习状态",
+        "INVALID_PAYLOAD": "教学操作参数无效，请刷新学习状态",
+        "MODEL_UNAVAILABLE": "教学运行时暂不可用，请重试",
+    }
+    code = data.get("code")
+    if not isinstance(code, str) or code not in details:
+        code = "MODEL_UNAVAILABLE"
+    return {"code": code, "detail": details[code], "retryable": data.get("retryable", True) is True}
+
+
 def authorize(sid, launch_token):
     actor = current_identity.get()
     if actor:
@@ -95,6 +117,8 @@ def validate(base, kind, payload):
         if payload.get("taskId") is not None and payload["taskId"] != base.get("currentTaskId"):
             raise SessionError(409, "当前学习任务已变化，请刷新后重试", code="TASK_CHANGED")
     elif kind in {"next_point", "previous_point"}:
+        if not payload and teaching.is_continuous(base):
+            return
         if set(payload) != {"taskId"} or payload["taskId"] != base.get("currentTaskId"):
             raise SessionError(409, "当前任务已变化", code="TASK_CHANGED")
     elif payload:
@@ -138,8 +162,8 @@ async def _recover_turn(sid, command_id, claimed):
         if event == "turn_result":
             return dict(prepared, **data["changes"])
         if event == "turn_error":
-            raise SessionError(503, data.get("detail", "教学运行时暂不可用"),
-                               code=data.get("code", "MODEL_UNAVAILABLE"))
+            failure = runtime_failure(data)
+            raise SessionError(503 if failure["retryable"] else 409, failure["detail"], code=failure["code"])
         if event == "turn_aborted":
             raise SessionError(409, "该提交已取消", code="COMMAND_CANCELLED")
     raise SessionError(503, "教学运行时未返回结果", code="MODEL_UNAVAILABLE")
@@ -155,8 +179,10 @@ def _complete_reset(sid, command_id, claimed):
 def _complete_learning(sid, command_id, claimed):
     if claimed["type"] in STREAM_COMMANDS:
         changed = asyncio.run(_recover_turn(sid, command_id, claimed))
-    else:
+    elif claimed["type"] == "finish":
         changed = teaching.finish(claimed["base"])
+    else:
+        raise SessionError(409, "该学习操作已停用，请刷新课堂", code="INVALID_ACTION")
     commands.complete(sid, command_id, claimed["token"], changed)
 
 
@@ -183,15 +209,10 @@ def process(sid, command_id):
         complete = _completion_handlers.get(claimed["type"], _complete_learning)
         complete(sid, command_id, claimed)
     except Exception as error:
-        code = getattr(error, "code", None) or ("MODEL_UNAVAILABLE" if isinstance(error, SessionError)
-                                               else "STORAGE_UNAVAILABLE")
-        failure = {"code": code, "detail": str(error) if isinstance(error, (SessionError, RecordConflict))
-                   else "保存学习记录失败，请稍后重试", "retryable": code not in {
-                       "VERSION_CONFLICT", "INVALID_ACTION", "INVALID_PAYLOAD", "COMMAND_CANCELLED"}}
         logger.exception("Student command failed: %s", command_id)
         # A lost commit acknowledgement must never turn a completed command into a failed one.
         try:
-            commands.fail(sid, command_id, token, failure)
+            commands.fail(sid, command_id, token, command_failure(error))
         except Exception:
             logger.exception("Command failure receipt unavailable; lease recovery will retry")
     finally:

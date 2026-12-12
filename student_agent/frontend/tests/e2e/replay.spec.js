@@ -6,7 +6,13 @@ const summary = [{ id: "c", title: "计算机网络", lessons: [
   { id: "L2", title: "分组交换与帧中继基础", week: 2, lessonNumber: 1, playerUrl: null },
 ] }];
 const feedback = { summary: "保留本次学习反馈", points: [] };
-const messages = [{ role: "student", text: "保留我的课堂复述", phase: "recall" }];
+const messages = [
+  { role: "student", text: "保留我的课堂复述", phase: "recall" },
+  { role: "assistant", text: "保留导师回复", phase: "recall", toolCards: [
+    { id: "mastery", kind: "mastery_unlocked", pointTitle: "分组交换", summaries: ["解释存储转发"] },
+    { id: "focus", kind: "focus_moved", fromPointTitle: "分组交换", toPointTitle: "帧中继" },
+  ] },
+];
 const postclassMessages = [{ role: "assistant", text: "保留我的课后对话", phase: "postclass-open" }];
 
 async function boot(page, { entry = "catalog", missingUrl = false, completed = true, failures = 0, wrongCourse = false, archived = false, requiresReset = false } = {}) {
@@ -157,10 +163,16 @@ test("reload directly into a completed lesson and replay", async ({ page }) => {
 });
 
 test("completed lesson exposes restored conversation history", async ({ page }) => {
-  await boot(page);
-  await enterCompleted(page);
-  await page.getByText(/查看历史会话/).click();
-  await expect(page.getByRole("log", { name: "历史课堂与课后对话" })).toContainText(messages[0].text);
+  await boot(page, { entry: "done" });
+  for (let visit = 0; visit < 2; visit++) {
+    if (visit) await page.reload();
+    await page.getByText(/查看历史会话/).click();
+    const history = page.getByRole("log", { name: "历史课堂与课后对话" });
+    await expect(history).toContainText(messages[0].text);
+    const reply = history.locator(".msg__bubble").filter({ hasText: "保留导师回复" });
+    await expect(reply.getByText("解释存储转发")).toHaveCount(1);
+    await expect(reply.getByText("分组交换 → 帧中继")).toHaveCount(1);
+  }
 });
 
 test("missing saved URL is fetched without restarting the lesson", async ({ page }) => {

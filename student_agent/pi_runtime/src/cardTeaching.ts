@@ -1,6 +1,24 @@
-import {grade} from './questionCards.js';
-export function pendingCard(dialogue:any,focus:any){return [...(dialogue.question_groups||[])].reverse().find((g:any)=>g.point_id===focus?.id&&Object.keys(g.results||{}).length<g.questions.length)||null;}
-export function addCard(dialogue:any,group:any,afterClass=false){group.phase=afterClass?'postclass':'discussion';(dialogue.question_groups??=[]).push(group);return group;}
-export function gradeSubmission(dialogue:any,focus:any,id:string,answers:any){const g=(dialogue.question_groups||[]).find((x:any)=>x.id===id);if(!focus||!g||g.point_id!==focus.id)throw Error('TASK_CHANGED');const updated=grade(g,answers);Object.assign(g,updated);return g;}
+import { grade, type QuestionGroup } from './questionCards.js';
 
-export const pending_card=pendingCard; export const add_card=addCard; export const grade_submission=gradeSubmission;
+type CardState = { question_groups?: QuestionGroup[] };
+type Focus = { id: string };
+
+export function pendingCard(dialogue: CardState, focus: Focus) {
+  return (dialogue.question_groups ?? []).findLast((group) =>
+    group.point_id === focus.id && Object.keys(group.results).length < group.questions.length) ?? null;
+}
+
+export function addCard(dialogue: CardState, group: QuestionGroup, afterClass = false) {
+  group.phase = afterClass ? 'postclass' : 'discussion';
+  (dialogue.question_groups ??= []).push(group);
+  return group;
+}
+
+export function gradeSubmission(dialogue: CardState, focus: Focus, id: string, answers: Record<string, number>) {
+  const group = dialogue.question_groups?.find((candidate) => candidate.id === id);
+  if (!group || group.point_id !== focus.id) throw new Error('题卡已改变');
+  Object.assign(group, grade(group, answers));
+  return group;
+}
+
+export { pendingCard as pending_card, addCard as add_card, gradeSubmission as grade_submission };

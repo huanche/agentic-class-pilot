@@ -17,19 +17,28 @@ _stream_client: httpx.AsyncClient | None = None
 
 
 async def close_client() -> None:
-    global _client
+    global _client, _stream_client
     if _client:
         client, _client = _client, None
         await client.aclose()
-    global _stream_client
     if _stream_client:
         client, _stream_client = _stream_client, None
         await client.aclose()
 
 
+def _request_headers(identity: BrowserStudent, course_id: str, request_id: str) -> dict[str, str]:
+    return {
+        "X-Platform-Learning-Key": settings.PLATFORM_TO_STUDENT_KEY,
+        "X-Platform-User-Id": str(identity.user_id),
+        "X-Platform-Course-Id": course_id,
+        "X-Platform-Protocol": "platform-cookie-v1",
+        "X-Request-Id": request_id,
+    }
+
+
 async def student_stream(method: str, path: str, identity: BrowserStudent,
                          course_id: str = "", body: dict | None = None,
-                         *, command: bool = True, request_id: str = "") -> httpx.Response:
+                         *, request_id: str = "") -> httpx.Response:
     """Open an upstream SSE response with a pool isolated from short requests."""
     global _stream_client
     if not settings.PLATFORM_TO_STUDENT_KEY:
@@ -40,10 +49,8 @@ async def student_stream(method: str, path: str, identity: BrowserStudent,
             follow_redirects=False, limits=httpx.Limits(max_connections=100, max_keepalive_connections=50),
             timeout=httpx.Timeout(settings.STUDENT_COMMAND_TIMEOUT_SECONDS, connect=3.0, pool=3.0),
         )
-    headers = {"X-Platform-Learning-Key": settings.PLATFORM_TO_STUDENT_KEY,
-               "X-Platform-User-Id": str(identity.user_id),
-               "X-Platform-Course-Id": course_id,
-               "X-Platform-Protocol": "platform-cookie-v1", "X-Request-Id": request_id}
+    headers = _request_headers(identity, course_id, request_id)
+    headers["Accept-Encoding"] = "identity"
     try:
         request = _stream_client.build_request(method, path, json=body, headers=headers)
         return await _stream_client.send(request, stream=True)
@@ -63,10 +70,7 @@ async def student_request(method: str, path: str, identity: BrowserStudent,
         # No await until assignment: initialization is atomic within the server event loop.
         _client = httpx.AsyncClient(base_url=settings.STUDENT_URL.rstrip("/"), trust_env=False,
                                    follow_redirects=False, limits=httpx.Limits(max_connections=50))
-    headers = {"X-Platform-Learning-Key": settings.PLATFORM_TO_STUDENT_KEY,
-               "X-Platform-User-Id": str(identity.user_id),
-               "X-Platform-Course-Id": course_id,
-               "X-Platform-Protocol": "platform-cookie-v1", "X-Request-Id": request_id}
+    headers = _request_headers(identity, course_id, request_id)
     try:
         response = await _client.request(method, path, json=body, headers=headers,
             timeout=httpx.Timeout(settings.STUDENT_COMMAND_TIMEOUT_SECONDS if command else 20.0,

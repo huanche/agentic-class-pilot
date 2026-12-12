@@ -190,8 +190,8 @@ test("student can exit even when the answer acceptance acknowledgement has not a
 test("continuous dialogue keeps navigation and chat available when the last point is skipped or mastered", async ({ page }) => {
   const commands = await setup(page, false, false, false, true);
   await page.getByRole("button", { name: "先跳过此知识点" }).click();
-  expect(commands.at(-1)).toMatchObject({ type: "next_point", payload: { taskId: "task-1" } });
   await expect(page.getByRole("log")).toContainText("先跳过，课后可以从卡住的步骤继续。");
+  expect(commands.at(-1)).toMatchObject({ type: "next_point", payload: { taskId: "task-1" } });
   await expect(page.getByRole("textbox")).toBeEnabled();
   await page.getByRole("button", { name: "结束本课并查看反馈", exact: true }).click();
   await page.getByRole("button", { name: "继续巩固", exact: true }).click();

@@ -210,8 +210,11 @@ def check_dependencies() -> None:
     version = subprocess.check_output([node, "--version"], text=True).strip()
     if int(version.removeprefix("v").split(".", 1)[0]) < 22:
         raise LocalError("Pi Runtime requires Node.js 22 or newer.")
-    if not (PI_RUNTIME / "node_modules/typescript/bin/tsc").is_file():
-        raise LocalError("Missing Pi Runtime dependencies. Run npm ci in student_agent/pi_runtime.")
+    manifest = json.loads((PI_RUNTIME / "package.json").read_text(encoding="utf-8"))
+    required = [Path("typescript/bin/tsc"), *(Path(package) / "package.json" for package in manifest["dependencies"])]
+    for dependency in required:
+        if not (PI_RUNTIME / "node_modules" / dependency).is_file():
+            raise LocalError(f"Missing Pi Runtime dependency {dependency}. Run npm ci in student_agent/pi_runtime.")
 
 
 def fingerprint(directory: Path, names: tuple[str, ...], directories: tuple[str, ...] = ("src",)) -> str:
@@ -228,18 +231,19 @@ def fingerprint(directory: Path, names: tuple[str, ...], directories: tuple[str,
 
 def prepare_pi_runtime(skip_build: bool, *, check_only: bool = False) -> None:
     artifact = PI_RUNTIME / "dist/server.js"
+    built = artifact.is_file() and artifact.stat().st_size > 0
     if check_only:
-        if not artifact.is_file():
+        if not built:
             raise LocalError("Pi Runtime build is missing. Run npm run build in student_agent/pi_runtime.")
         return
     expected = fingerprint(PI_RUNTIME, ("package.json", "package-lock.json", "tsconfig.json"))
     stamp = RUNTIME / "pi-runtime.fingerprint"
-    if artifact.is_file() and stamp.is_file() and stamp.read_text().strip() == expected:
+    if built and stamp.is_file() and stamp.read_text().strip() == expected:
         return
     if skip_build:
         raise LocalError("Pi Runtime build freshness is unverified; run without --skip-build.")
     run([shutil.which("node"), str(PI_RUNTIME / "node_modules/typescript/bin/tsc"), "-p", "tsconfig.json"], PI_RUNTIME)
-    if not artifact.is_file():
+    if not artifact.is_file() or artifact.stat().st_size == 0:
         raise LocalError("Pi Runtime build produced no dist/server.js.")
     stamp.write_text(expected, encoding="utf-8")
 

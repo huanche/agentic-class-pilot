@@ -10,7 +10,7 @@ from backend.infrastructure import persistence
 from backend.session import command_runtime
 from backend.session import service as learning_session
 from backend.infrastructure import platform_access
-from test_reliable_commands import active, command, post, post_reset, stored
+from test_reliable_commands import active, command, post, post_reset, receipt, stored, stream
 
 
 def event_counts(pg):
@@ -30,7 +30,8 @@ def test_command_task_and_message_ids_are_bound_before_completion_and_stable_aft
     student = response.json()["sessionView"]["messages"][0]
     assert student["messageId"] == accepted["studentMessageId"] and student["taskId"] == accepted["taskId"]
     before = event_counts(pg)
-    assert post(active, body).json() == response.json()
+    assert stream(active, body).status_code == 409
+    assert receipt(active, body).json() == response.json()
     assert event_counts(pg) == before
     with pg() as connection:
         row = connection.execute("SELECT message_id,task_id,episode_id FROM student.student_messages WHERE seq=1").fetchone()
@@ -53,8 +54,8 @@ def test_record_write_failure_rolls_back_messages_observations_help_and_task_cha
         raise RuntimeError("failure after trace records before snapshot")
     monkeypatch.setattr(persistence, "write_records", broken)
     body = command(active[1])
-    response = post(active, body)
-    assert response.status_code == 503
+    response = stream(active, body)
+    assert response.status_code == 200 and "event: error" in response.text
     receipt = commands.read("session", body["commandId"])
     assert receipt["status"] == "failed"
     assert event_counts(pg) == before and stored()["messages"] == []

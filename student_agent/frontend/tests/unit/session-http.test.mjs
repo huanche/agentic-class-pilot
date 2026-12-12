@@ -22,7 +22,8 @@ test("stream network errors are not retried on the non-stream endpoint", async t
     urls.push(url);
     throw new TypeError("Failed to fetch");
   });
-  await assert.rejects(requestSession("/session/s/commands/stream", "POST", { commandId: "c" }), /Failed to fetch/);
+  await assert.rejects(requestSession("/session/s/commands/stream", "POST", { commandId: "c" }),
+    error => error.code === "STREAM_INTERRUPTED" && error.cause.message === "Failed to fetch");
   assert.deepEqual(urls, ["/api/session/s/commands/stream"]);
 });
 
