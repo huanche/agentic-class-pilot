@@ -6,14 +6,21 @@ const summary = [{ id: "c", title: "计算机网络", lessons: [
   { id: "L2", title: "分组交换与帧中继基础", week: 2, lessonNumber: 1, playerUrl: null },
 ] }];
 const feedback = { summary: "保留本次学习反馈", points: [] };
-const messages = [{ role: "student", text: "保留我的课堂复述", phase: "recall" }];
+const messages = [
+  { role: "student", text: "保留我的课堂复述", phase: "recall" },
+  { role: "assistant", text: "保留导师回复", phase: "recall", toolCards: [
+    { id: "mastery", kind: "mastery_unlocked", pointTitle: "分组交换", summaries: ["解释存储转发"] },
+    { id: "focus", kind: "focus_moved", fromPointTitle: "分组交换", toPointTitle: "帧中继" },
+  ] },
+];
 const postclassMessages = [{ role: "assistant", text: "保留我的课后对话", phase: "postclass-open" }];
 
-async function boot(page, { entry = "catalog", missingUrl = false, completed = true, failures = 0, wrongCourse = false } = {}) {
+async function boot(page, { entry = "catalog", missingUrl = false, completed = true, failures = 0, wrongCourse = false, archived = false, requiresReset = false } = {}) {
   const courses = structuredClone(summary);
   courses[0].lessons[1] = { ...courses[0].lessons[1], playerUrl: missingUrl ? null : playerUrl, classroomId: "room-2" };
   const snapshot = Buffer.from(JSON.stringify({ lessonId: "L2", phase: "done" })).toString("base64url") + ".signature";
-  const saved = { sessionId: "saved", userId: "u", stateVersion: 5, contentGeneration: 0, lessonId: "L2", phase: "done", courses, feedback, messages,
+  const saved = { sessionId: "saved", userId: "u", stateVersion: 5, contentGeneration: 0, lessonId: "L2", phase: requiresReset ? "discussion" : "done", courses, feedback, messages,
+    requiresLessonReset: requiresReset, historicalReadOnly: archived,
     postclassMessages, postclassStage: "open", preparation: "ready", browserCourseKey: "u:c" };
   const catalog = { sessionId: "catalog", userId: "u", stateVersion: 0, lessonId: null, phase: "idle", courses: summary,
     messages: [], browserCourseKey: "u:c" };
@@ -28,6 +35,7 @@ async function boot(page, { entry = "catalog", missingUrl = false, completed = t
   await page.route("**/classroom-player/**", route => route.fulfill({ contentType: "text/html", body: "<p>课堂播放器</p>" }));
   await page.route("**/api/session/**", async route => {
     const path = new URL(route.request().url()).pathname;
+    if (path.endsWith("/commands/stream")) return route.fulfill({ status: 404, json: { detail: "Not Found" } });
     if (path === "/api/session/presence") {
       expect(route.request().method()).toBe("POST");
       expect(route.request().headers()["x-csrf-token"]).toBeTruthy();
@@ -50,6 +58,11 @@ async function boot(page, { entry = "catalog", missingUrl = false, completed = t
       const view=command.type==="start_discussion" ? {...saved,phase:"discussion",agentStage:"wrapup"} : command.type==="continue_after_class" ? {...saved,postclassStage:"open"} : saved;
       body={commandId:command.commandId,status:"completed",sessionView:{...view,stateVersion:7}};
     }
+    else if (path.endsWith("/reset")) {
+      const command = route.request().postDataJSON();
+      expect(command.expectedStateVersion).toBe(saved.stateVersion);
+      body = { commandId: command.commandId, status: "completed", sessionView: catalog };
+    }
     else if (path.endsWith("/discussion")) body = { ...saved, phase: "discussion", agentStage: "wrapup" };
     else if (path.endsWith("/end")) body = saved;
     else if (path.endsWith("/playback")) {
@@ -66,6 +79,8 @@ async function boot(page, { entry = "catalog", missingUrl = false, completed = t
 
 async function enterCompleted(page) {
   await page.getByRole("button", { name: /分组交换与帧中继基础/ }).click();
+  await expect(page.locator("details.knowledge-feedback > summary")).toBeVisible();
+  if (await page.locator("details.knowledge-feedback").getAttribute("open") === null) await page.locator("details.knowledge-feedback > summary").click();
   await expect(page.getByText(feedback.summary)).toBeVisible();
 }
 
@@ -119,6 +134,8 @@ test("reenter completed lesson from catalog and retain feedback and conversation
   await page.getByRole("button", { name: "回看视频" }).click();
   await expectReplay(page);
   await page.getByRole("button", { name: "返回学习反馈" }).click();
+  await expect(page.locator("details.knowledge-feedback > summary")).toBeVisible();
+  if (await page.locator("details.knowledge-feedback").getAttribute("open") === null) await page.locator("details.knowledge-feedback > summary").click();
   await expect(page.getByText(feedback.summary)).toBeVisible();
   await page.getByRole("button", { name: "与 AI 自由提问" }).click();
   await expect(page.getByText(postclassMessages[0].text)).toBeVisible();
@@ -146,10 +163,16 @@ test("reload directly into a completed lesson and replay", async ({ page }) => {
 });
 
 test("completed lesson exposes restored conversation history", async ({ page }) => {
-  await boot(page);
-  await enterCompleted(page);
-  await page.getByText(/查看历史会话/).click();
-  await expect(page.getByRole("log", { name: "历史课堂与课后对话" })).toContainText(messages[0].text);
+  await boot(page, { entry: "done" });
+  for (let visit = 0; visit < 2; visit++) {
+    if (visit) await page.reload();
+    await page.getByText(/查看历史会话/).click();
+    const history = page.getByRole("log", { name: "历史课堂与课后对话" });
+    await expect(history).toContainText(messages[0].text);
+    const reply = history.locator(".msg__bubble").filter({ hasText: "保留导师回复" });
+    await expect(reply.getByText("解释存储转发")).toHaveCount(1);
+    await expect(reply.getByText("分组交换 → 帧中继")).toHaveCount(1);
+  }
 });
 
 test("missing saved URL is fetched without restarting the lesson", async ({ page }) => {
@@ -166,6 +189,8 @@ test("failed playback lookup stays on feedback and can be retried", async ({ pag
   await enterCompleted(page);
   await page.getByRole("button", { name: "回看视频" }).click();
   await expect(page.getByRole("main").getByRole("alert")).toContainText("平台服务暂不可用");
+  await expect(page.locator("details.knowledge-feedback > summary")).toBeVisible();
+  if (await page.locator("details.knowledge-feedback").getAttribute("open") === null) await page.locator("details.knowledge-feedback > summary").click();
   await expect(page.getByText(feedback.summary)).toBeVisible();
   await expect(page.getByLabel("课后视频播放器")).toHaveCount(0);
   await page.getByRole("button", { name: "重试回看" }).click();
@@ -177,6 +202,8 @@ test("playback response from another course is rejected", async ({ page }) => {
   await enterCompleted(page);
   await page.getByRole("button", { name: "回看视频" }).click();
   await expect(page.getByRole("main").getByRole("alert")).toContainText("播放信息与当前课时不匹配");
+  await expect(page.locator("details.knowledge-feedback > summary")).toBeVisible();
+  if (await page.locator("details.knowledge-feedback").getAttribute("open") === null) await page.locator("details.knowledge-feedback > summary").click();
   await expect(page.getByText(feedback.summary)).toBeVisible();
   await expect(page.getByLabel("课后视频播放器")).toHaveCount(0);
 });
@@ -190,7 +217,29 @@ test("player error returns to feedback with a retry action", async ({ page }) =>
     parent.postMessage({ type: "PLAYER_ERROR", message: "课堂播放器暂不可用" }, location.origin);
   });
   await expect(page.getByRole("main").getByRole("alert")).toContainText("课堂播放器暂不可用");
+  await expect(page.locator("details.knowledge-feedback > summary")).toBeVisible();
+  if (await page.locator("details.knowledge-feedback").getAttribute("open") === null) await page.locator("details.knowledge-feedback > summary").click();
   await expect(page.getByText(feedback.summary)).toBeVisible();
   await page.getByRole("button", { name: "重试回看" }).click();
   await expectReplay(page);
+});
+
+
+test("archived legacy lesson keeps feedback and replay", async ({ page }) => {
+  await boot(page, { archived: true });
+  await enterCompleted(page);
+  await expect(page.getByRole("button", { name: "与 AI 自由提问" })).toHaveCount(0);
+  await page.getByRole("button", { name: "回看视频" }).click();
+  await expectReplay(page);
+});
+
+test("unfinished legacy lesson offers an explicit reset before starting over", async ({ page }) => {
+  const requests = await boot(page, { requiresReset: true });
+  await page.getByRole("button", { name: /分组交换与帧中继基础/ }).click();
+  await expect(page.getByRole("main").getByRole("alert")).toHaveText("课堂已升级，请重置本课重新开始。");
+  await page.getByRole("button", { name: "重置本课学习进度" }).click();
+  await expect(page.getByRole("group", { name: "确认重置本课学习进度" })).toBeVisible();
+  await page.getByRole("button", { name: "确认重置本课" }).click();
+  await expect(page.getByRole("button", { name: /分组交换与帧中继基础/ })).toBeVisible();
+  expect(requests).toContain("/api/session/saved/reset");
 });

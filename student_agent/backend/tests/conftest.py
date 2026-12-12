@@ -32,7 +32,7 @@ def without_trace(value):
         return [without_trace(item) for item in value]
     if isinstance(value, dict):
         added = {"messageId", "episodeId", "taskId", "createdAt", "recordOrigin", "relatedTaskIds",
-                 "recordSchemaVersion", "evidenceSummary", "observationIds", "evidenceLimitations"}
+                 "recordSchemaVersion", "evidenceSummary", "observationIds", "evidenceLimitations", "toolCards"}
         return {key: without_trace(item) for key, item in value.items() if key not in added}
     return value
 

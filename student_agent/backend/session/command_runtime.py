@@ -1,12 +1,13 @@
 """Durable execution of existing teaching actions, outside database transactions."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import secrets
 from threading import Event, Lock, Thread
 
 from backend.infrastructure import commands
-from backend.infrastructure import persistence
+from backend.infrastructure import persistence, pi_runtime_client
 from backend.infrastructure import published_knowledge
 from backend.content.knowledge import CURRICULUM_VERSION
 from backend.infrastructure.persistence import RecordConflict
@@ -25,6 +26,28 @@ def conflict(error: RecordConflict) -> SessionError:
     status = {"ACCESS_DENIED": 403, "SESSION_RESET": 410, "HISTORY_NOT_FOUND": 404,
               "COMMANDS_DRAINING": 503}.get(error.code, 409)
     return SessionError(status, str(error), code=error.code)
+
+
+def command_failure(error):
+    if isinstance(error, RecordConflict):
+        error = conflict(error)
+    if isinstance(error, SessionError):
+        return {"code": error.code or "MODEL_UNAVAILABLE", "detail": error.detail,
+                "retryable": error.status_code >= 500}
+    return {"code": "STORAGE_UNAVAILABLE", "detail": "保存学习记录失败，请稍后重试", "retryable": True}
+
+
+def runtime_failure(data):
+    details = {
+        "MODEL_TIMEOUT": "课堂导师响应超时，请重试",
+        "INVALID_ACTION": "当前阶段不允许此操作，请刷新学习状态",
+        "INVALID_PAYLOAD": "教学操作参数无效，请刷新学习状态",
+        "MODEL_UNAVAILABLE": "教学运行时暂不可用，请重试",
+    }
+    code = data.get("code")
+    if not isinstance(code, str) or code not in details:
+        code = "MODEL_UNAVAILABLE"
+    return {"code": code, "detail": details[code], "retryable": data.get("retryable", True) is True}
 
 
 def authorize(sid, launch_token):
@@ -46,8 +69,6 @@ def authorize(sid, launch_token):
 
 
 def validate(base, kind, payload):
-    if teaching.is_dynamic(base):
-        return teaching.validate_dynamic_command(base, kind, payload)
     phase = base.get("phase")
     if kind == "start_discussion":
         valid = phase == "discussion" or (phase == "video" and base.get("dialogue")
@@ -96,44 +117,56 @@ def validate(base, kind, payload):
         if payload.get("taskId") is not None and payload["taskId"] != base.get("currentTaskId"):
             raise SessionError(409, "当前学习任务已变化，请刷新后重试", code="TASK_CHANGED")
     elif kind in {"next_point", "previous_point"}:
+        if not payload and teaching.is_continuous(base):
+            return
         if set(payload) != {"taskId"} or payload["taskId"] != base.get("currentTaskId"):
             raise SessionError(409, "当前任务已变化", code="TASK_CHANGED")
     elif payload:
         raise SessionError(422, "操作不接受额外参数", code="INVALID_PAYLOAD")
 
 
-def _changes(base, kind, payload):
-    if kind in {"next_point", "previous_point"}:
-        return teaching.navigate_point_turn(base, "next" if kind == "next_point" else "previous")
-    if kind in {"submit_answer", "postclass_answer"} and "cardId" in payload and teaching.is_typed(base):
-        return teaching.card_turn(base, payload["cardId"], payload["answers"])
-    if teaching.is_dynamic(base):
-        extra = teaching.dynamic_command(base, kind, payload)
-        if extra is not None:
-            return extra
+def validate_stream(base, kind, payload):
+    teaching.require_compatible_snapshot(base)
+    if not teaching.is_continuous(base):
+        raise SessionError(409, "此历史会话已结束，可查看反馈和回看", code="INVALID_ACTION")
+    validate(base, kind, payload)
+
+
+STREAM_COMMANDS = {"start_discussion", "submit_answer", "postclass_answer", "continue_after_class",
+                   "next_point", "previous_point"}
+
+
+def prepare_turn(sid, command_id, claimed, *, debug=False):
+    base = claimed["base"]
     prepared = {}
     if (base["phase"] != "done" and not base.get("contentRef")
-            and kind in {"start_discussion", "submit_answer"}
+            and claimed["type"] in {"start_discussion", "submit_answer"}
             and (base.get("dialogue") or {}).get("curriculum_version") != CURRICULUM_VERSION):
-        context = base["context"]
-        result = published_knowledge.read(str(context["courseId"]), str(base["lessonId"]), base["videoRevision"])
+        result = published_knowledge.read(str(base["context"]["courseId"]), str(base["lessonId"]), base["videoRevision"])
         if not result or result["status"] != "ready":
             raise SessionError(409, "本课知识点正在整理，请稍后重试", code="CONTENT_NOT_READY")
         prepared = {"dialogue": teaching.new_dialogue(result["points"], continuous=True), "preparation": "ready",
                     "preparationCoverage": result["coverage"]}
-        base = dict(base, **prepared)
-    if kind == "start_discussion":
-        changed = teaching.start_discussion(base)
-    elif kind in {"submit_answer", "postclass_answer"}:
-        turn = teaching.postclass_turn if base["phase"] == "done" else teaching.classroom_turn
-        changed = turn(base, payload["text"])
-    elif kind == "finish":
-        changed = teaching.finish(base)
-    elif kind == "continue_after_class":
-        changed = teaching.start_postclass(base)
-    else:
-        raise SessionError(409, "无效的教学命令", code="INVALID_ACTION")
-    return dict(prepared, **changed)
+    payload = {"commandId": command_id, "sessionId": sid, "kind": claimed["type"],
+               "phase": base["phase"], "postclassStage": base.get("postclassStage"),
+               "dialogue": prepared.get("dialogue", base.get("dialogue")), "messages": base["messages"],
+               "studentMessageId": claimed.get("studentMessageId"), "payload": claimed["payload"], "debugTrace": debug}
+    return payload, prepared
+
+
+async def _recover_turn(sid, command_id, claimed):
+    validate_stream(claimed["base"], claimed["type"], claimed["payload"])
+    payload, prepared = prepare_turn(sid, command_id, claimed)
+    headers = {"X-Session-Id": sid, "X-Command-Id": command_id}
+    async for event, data in pi_runtime_client.runtime_client.events(payload, headers):
+        if event == "turn_result":
+            return dict(prepared, **data["changes"])
+        if event == "turn_error":
+            failure = runtime_failure(data)
+            raise SessionError(503 if failure["retryable"] else 409, failure["detail"], code=failure["code"])
+        if event == "turn_aborted":
+            raise SessionError(409, "该提交已取消", code="COMMAND_CANCELLED")
+    raise SessionError(503, "教学运行时未返回结果", code="MODEL_UNAVAILABLE")
 
 
 def _complete_reset(sid, command_id, claimed):
@@ -144,8 +177,12 @@ def _complete_reset(sid, command_id, claimed):
 
 
 def _complete_learning(sid, command_id, claimed):
-    base = dict(claimed["base"], _studentMessageId=claimed["studentMessageId"])
-    changed = _changes(base, claimed["type"], claimed["payload"])
+    if claimed["type"] in STREAM_COMMANDS:
+        changed = asyncio.run(_recover_turn(sid, command_id, claimed))
+    elif claimed["type"] == "finish":
+        changed = teaching.finish(claimed["base"])
+    else:
+        raise SessionError(409, "该学习操作已停用，请刷新课堂", code="INVALID_ACTION")
     commands.complete(sid, command_id, claimed["token"], changed)
 
 
@@ -172,15 +209,10 @@ def process(sid, command_id):
         complete = _completion_handlers.get(claimed["type"], _complete_learning)
         complete(sid, command_id, claimed)
     except Exception as error:
-        code = getattr(error, "code", None) or ("MODEL_UNAVAILABLE" if isinstance(error, SessionError)
-                                               else "STORAGE_UNAVAILABLE")
-        failure = {"code": code, "detail": str(error) if isinstance(error, (SessionError, RecordConflict))
-                   else "保存学习记录失败，请稍后重试", "retryable": code not in {
-                       "VERSION_CONFLICT", "INVALID_ACTION", "INVALID_PAYLOAD", "COMMAND_CANCELLED"}}
         logger.exception("Student command failed: %s", command_id)
         # A lost commit acknowledgement must never turn a completed command into a failed one.
         try:
-            commands.fail(sid, command_id, token, failure)
+            commands.fail(sid, command_id, token, command_failure(error))
         except Exception:
             logger.exception("Command failure receipt unavailable; lease recovery will retry")
     finally:
@@ -212,7 +244,7 @@ def result(sid, command_id, launch_token=""):
 
 
 def _validate_reset(base, _kind, _payload):
-    if base.get("phase") != "done":
+    if base.get("phase") != "done" and not teaching.requires_lesson_reset(base):
         raise SessionError(409, "请先结束本节课", code="INVALID_ACTION")
 
 
@@ -222,6 +254,8 @@ def execute_reset(sid, identity, launch_token):
 
 
 def execute(sid, command, launch_token):
+    if command["type"] in STREAM_COMMANDS:
+        raise SessionError(409, "请通过流式学习命令继续对话", code="INVALID_ACTION")
     return _execute(sid, command, launch_token, validate)
 
 

@@ -8,6 +8,7 @@ import { nativePptxPage } from '@/lib/onlyoffice/native-player';
 import { useCanvasStore } from '@/lib/store/canvas';
 import { WhiteboardCanvas } from '@/components/whiteboard/whiteboard-canvas';
 import type { ClassroomVideoPlan } from '@/lib/classroom-video/types';
+import type { TimelineProjectResult } from '@/lib/classroom-video/timeline-project';
 import {
   createCaptureReadinessGate,
   CAPTURE_SOURCE_LOAD_TIMEOUT_MS,
@@ -24,6 +25,14 @@ declare global {
       run(durations: Record<string, number>): Promise<CaptureResult>;
     };
     classroomCaptureError?: string;
+    classroomCaptureSettledFrame?: () => Promise<void>;
+    classroomTimeline?: {
+      build(
+        sceneId: string,
+        durations: Record<string, number>,
+        audio: Record<string, string>,
+      ): Promise<TimelineProjectResult>;
+    };
   }
 }
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -58,6 +67,12 @@ export function ClassroomCaptureSurface({ id, version }: { id: string; version: 
           generationComplete: true,
         });
         setPlan(snapshot);
+        window.classroomTimeline = {
+          async build(sceneId, durations, audio) {
+            const { buildTimelineProject } = await import('@/lib/classroom-video/timeline-project');
+            return buildTimelineProject(snapshot, sceneId, durations, audio);
+          },
+        };
         window.classroomCapture = {
           async ready(sceneId) {
             await readiness.prepare(sceneId, async () => {
@@ -93,10 +108,22 @@ export function ClassroomCaptureSurface({ id, version }: { id: string; version: 
             if (!target) throw new Error('课件页面尚未加载');
             readiness.assertReady(target.id);
             const speech: CaptureResult['speech'] = [];
+            const nativePage = nativePptxPage(state.stage, target);
+            let nativeFramePending = false;
+            const settleNativeFrame = async () => {
+              if (!nativeFramePending) return;
+              if (!window.classroomCaptureSettledFrame)
+                throw new Error('原稿动画录制服务尚未更新');
+              await frame();
+              await frame();
+              await window.classroomCaptureSettledFrame();
+              nativeFramePending = false;
+            };
             for (const action of target.actions || []) {
               if (action.type === 'speech') {
                 const duration = durations[action.id];
                 if (!(duration > 0)) throw new Error(`配音时长无效: ${action.id}`);
+                await settleNativeFrame();
                 speech.push({
                   actionId: action.id,
                   epoch: performance.timeOrigin + performance.now(),
@@ -110,8 +137,11 @@ export function ClassroomCaptureSurface({ id, version }: { id: string; version: 
                 )
                   throw new Error(`此页包含尚不支持转视频的动作: ${action.type}`);
                 await engine.execute(action, { persistEffects: true });
+                if (nativePage && action.type === 'reveal' && action.pptxStep)
+                  nativeFramePending = true;
               }
             }
+            await settleNativeFrame();
             await sleep(300);
             engine.clearEffects();
             return { speech, endEpoch: performance.timeOrigin + performance.now() };
@@ -125,6 +155,7 @@ export function ClassroomCaptureSurface({ id, version }: { id: string; version: 
       disposed = true;
       readiness.invalidate();
       delete window.classroomCapture;
+      delete window.classroomTimeline;
       engine.clearEffects();
     };
   }, [id, version]);

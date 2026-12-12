@@ -48,6 +48,32 @@ function fixture(t, { handler, state = {}, stored = new Map(), commandOptions = 
     start: async () => { await controller.initialize({ url: "https://app.test/app/" }); await controller.loadLesson(courses[0].lessons[0]); } };
 }
 
+test("opening discussion publishes the streamed draft before adopting the saved conversation", async t => {
+  const gate = deferred();
+  const f = fixture(t, { state: { phase: "video", allowedCommands: ["start_discussion"] },
+    handler: async ({ path, body, options, server }) => {
+      if (!path.endsWith("/commands/stream")) return;
+      const { commandId } = body;
+      options.onStreamEvent({ event: "accepted", data: { commandId, stateVersion: 6, debugEnabled: false } });
+      options.onStreamEvent({ event: "text_delta", data: { commandId, delta: "**开场" } });
+      await gate.promise;
+      return { event: "completed", data: { commandId, appliedStateVersion: 7,
+        sessionView: { ...server, phase: "discussion", stateVersion: 7,
+          messages: [{ role: "assistant", text: "**开场白**" }] } } };
+    } });
+  await f.start();
+  const opening = f.controller.dispatch({ type: "start_discussion" });
+  assert.deepEqual(f.controller.getView().streamingReply, {
+    commandId: "cmd-1", stateVersion: 6, text: "**开场",
+  });
+  assert.equal(f.controller.getView().screen, "discussion");
+  gate.resolve();
+  const view = await opening;
+  assert.equal(view.streamingReply, null);
+  assert.equal(view.messages[0].text, "**开场白**");
+  assert.equal(view.busy, false);
+});
+
 test("one Interface loads authenticated history and submits structured help with the current task", async t => {
   const f = fixture(t); await f.start();
   await f.controller.dispatch({ type: "request_help", text: "请给提示" });
@@ -155,8 +181,9 @@ test("preparation refresh and replay refresh preserve player identity and presen
 
 test("postclass is presentation under done and refreshing cannot move it back to classroom", async t => {
   const f = fixture(t, { state: { phase: "done", allowedCommands: ["continue_after_class"] },
-    handler: ({ path, server }) => path.endsWith("/commands") ? { commandId: "cmd-1", status: "completed",
-      sessionView: { ...server, stateVersion: 7, postclassStage: "open", allowedCommands: ["postclass_answer", "pause", "finish"] } } : undefined });
+    handler: ({ path, server, body }) => path.endsWith("/commands/stream") ? { event: "completed",
+      data: { commandId: body.commandId, sessionView: { ...server, stateVersion: 7, postclassStage: "open",
+        allowedCommands: ["postclass_answer", "pause", "finish"] } } } : undefined });
   await f.start(); await f.controller.dispatch({ type: "continue_after_class" });
   f.set({ stateVersion: 7, postclassStage: "open" }); await f.controller.refresh();
   assert.equal(f.controller.getView().phase, "done");
@@ -278,4 +305,97 @@ test("revocation during refresh returns to authenticated entry and stops polling
   assert.equal(f.controller.getView().screen, "auth");
   assert.equal(f.timers.size, 0);
   assert.equal(f.calls.filter(c => c.path === "/session/start").length, starts);
+});
+
+
+test("continuous topic navigation uses the stream and the current task identity", async t => {
+  const f = fixture(t, { state: { flowVersion: "legacy_recall_v3", continuousDialogue: true },
+    handler: ({ path, body, server }) => path.endsWith("/commands/stream") ? {
+      event: "completed", data: { commandId: body.commandId, sessionView: { ...server, stateVersion: 7 } },
+    } : undefined });
+  await f.start();
+  await f.controller.dispatch({ type: "next_point" });
+  const command = f.calls.find(call => call.path.endsWith("/commands/stream"));
+  assert.equal(command.body.type, "next_point");
+  assert.deepEqual(command.body.payload, { taskId: "task-1" });
+});
+
+for (const status of ["cancelled", "completed"]) {
+  test(`stop adopts the ${status} receipt and isolates the next stream from late frames`, async t => {
+    const oldStream = deferred();
+    const firstFrame = deferred();
+    const messages = status === "completed" ? [{ role: "assistant", text: "完整回复" }] : [];
+    const stoppedVersion = status === "completed" ? 7 : 6;
+    const f = fixture(t, { handler: async ({ path, body, options, server }) => {
+      if (path.endsWith("/abort")) return { commandId: "cmd-1", status,
+        sessionView: { ...server, stateVersion: stoppedVersion, messages } };
+      if (!path.endsWith("/commands/stream")) return;
+      const { commandId } = body;
+      options.onStreamEvent({ event: "accepted", data: { commandId, stateVersion: body.expectedStateVersion + 1 } });
+      if (commandId === "cmd-1") {
+        options.onStreamEvent({ event: "tool_card", data: { commandId, card: { id: "focus", kind: "focus_moved" } } });
+        firstFrame.resolve(options.signal);
+        await oldStream.promise;
+        options.onStreamEvent({ event: "text_delta", data: { commandId, delta: "迟到的旧回复" } });
+      }
+      return { event: "completed", data: { commandId, sessionView: { ...server, stateVersion: stoppedVersion + 2,
+        messages: [{ role: "assistant", text: commandId === "cmd-1" ? "旧回复" : "修改后的回复" }] } } };
+    } });
+    await f.start();
+    const original = f.controller.dispatch({ type: "submit_answer", text: "原话" });
+    const signal = await firstFrame.promise;
+    assert.equal(f.controller.getView().streamingToolCards.length, 1);
+    const result = await f.controller.stopStreaming();
+    assert.equal(signal.aborted, true);
+    assert.equal(result.restoredText, status === "cancelled" ? "原话" : null);
+    assert.deepEqual(f.controller.getView().messages, messages);
+    assert.deepEqual(f.controller.getView().streamingToolCards, []);
+    assert.equal(f.stored.has("student_pending_command:u:s"), false);
+    await f.controller.dispatch({ type: "submit_answer", text: "原话修改后" });
+    const streams = f.calls.filter(call => call.path.endsWith("/commands/stream"));
+    assert.deepEqual(streams.map(call => [call.body.commandId, call.body.expectedStateVersion]), [
+      ["cmd-1", 5], ["cmd-2", stoppedVersion],
+    ]);
+    oldStream.resolve();
+    await original;
+    assert.equal(f.controller.getView().messages[0].text, "修改后的回复");
+  });
+}
+
+test("postclass shows the opening tool card and retains gated traces after completion", async t => {
+  const firstFrame = deferred();
+  const finish = deferred();
+  const card = { id: "focus", kind: "focus_moved" };
+  const f = fixture(t, { state: { phase: "done", allowedCommands: ["continue_after_class"] },
+    handler: async ({ path, body, options, server }) => {
+      if (!path.endsWith("/commands/stream")) return;
+      const { commandId } = body;
+      options.onStreamEvent({ event: "accepted", data: { commandId, debugEnabled: true, stateVersion: 6 } });
+      options.onStreamEvent({ event: "tool_card", data: { commandId, card } });
+      options.onStreamEvent({ event: "debug_trace", data: { commandId, kind: "tool_result", payload: { ok: true } } });
+      firstFrame.resolve();
+      await finish.promise;
+      return { event: "completed", data: { commandId, sessionView: { ...server, stateVersion: 7, postclassStage: "open" } } };
+    } });
+  await f.start();
+  const operation = f.controller.dispatch({ type: "continue_after_class" });
+  await firstFrame.promise;
+  assert.equal(f.controller.getView().screen, "postclass");
+  assert.deepEqual(f.controller.getView().streamingToolCards, [card]);
+  finish.resolve();
+  await operation;
+  assert.equal(f.controller.getView().debugEnabled, true);
+  assert.deepEqual(f.controller.getView().debugTraces[0].payload, { ok: true });
+});
+
+test("a lost stream before acceptance preserves the draft's command and learning screen", async t => {
+  const f = fixture(t, { handler: ({ path }) => {
+    if (path.endsWith("/commands/stream")) throw Object.assign(new Error("连接中断"), { code: "STREAM_INTERRUPTED" });
+    if (path.endsWith("/status")) throw Object.assign(new Error("找不到提交"), { status: 404, code: "COMMAND_NOT_FOUND" });
+  } });
+  await f.start();
+  await assert.rejects(f.controller.dispatch({ type: "submit_answer", text: "尚未确认的回答" }), /连接中断/);
+  assert.equal(f.controller.getView().screen, "discussion");
+  assert.equal(f.controller.getView().busy, false);
+  assert.equal(JSON.parse(f.stored.get("student_pending_command:u:s")).commandId, "cmd-1");
 });

@@ -38,6 +38,7 @@ async function setup(page, pendingAnswer = false, delayAcknowledgement = false, 
   await page.addInitScript(() => localStorage.setItem("student_last_course:u", "c"));
   await page.route("**/api/session/**", async route => {
     const path = new URL(route.request().url()).pathname;
+    if (path.endsWith("/commands/stream")) return route.fulfill({ status: 404, json: { detail: "Not Found" } });
     if (path === "/api/session/presence") {
       expect(route.request().method()).toBe("POST");
       expect(route.request().headers()["x-csrf-token"]).toBeTruthy();
@@ -131,6 +132,8 @@ test("typed feedback shows abilities, gaps and next steps without rounds; comple
   const commands = await setup(page);
   await expect(page.getByLabel("课堂阶段进度")).not.toContainText("深入讨论");
   await finishClass(page);
+  await expect(page.locator("details.knowledge-feedback > summary")).toBeVisible();
+  if (await page.locator("details.knowledge-feedback").getAttribute("open") === null) await page.locator("details.knowledge-feedback > summary").click();
   const feedback = page.getByRole("region", { name: "本课学习反馈" });
   await expect(feedback).toContainText("能说明 Push 和 Pop 的作用");
   await expect(feedback).toContainText("某一步取走了非栈顶元素");
@@ -157,6 +160,8 @@ test("exit remains available while a postclass answer is processing and returns 
   const exit = page.getByRole("button", { name: "退出巩固并保留进度", exact: true });
   await expect(exit).toBeEnabled();
   await exit.click();
+  await expect(page.locator("details.knowledge-feedback > summary")).toBeVisible();
+  if (await page.locator("details.knowledge-feedback").getAttribute("open") === null) await page.locator("details.knowledge-feedback > summary").click();
   await expect(page.getByRole("heading", { name: "本课学习反馈" })).toBeVisible();
   expect(commands.at(-1).type).toBe("finish");
   await expect(page.getByText("本课知识点已全部掌握。", { exact: true })).toHaveCount(0);
@@ -171,6 +176,8 @@ test("student can exit even when the answer acceptance acknowledgement has not a
     await page.getByRole("button", { name: "发送", exact: true }).click();
     await expect.poll(() => commands.some(command => command.type === "postclass_answer")).toBeTruthy();
     await page.getByRole("button", { name: "退出巩固并保留进度", exact: true }).click();
+    await expect(page.locator("details.knowledge-feedback > summary")).toBeVisible();
+  if (await page.locator("details.knowledge-feedback").getAttribute("open") === null) await page.locator("details.knowledge-feedback > summary").click();
     await expect(page.getByRole("heading", { name: "本课学习反馈" })).toBeVisible();
     await expect(page.getByText("学习状态已更新，请刷新后重试", { exact: true })).toHaveCount(0);
     await expect(page.getByText("本课知识点已全部掌握。", { exact: true })).toHaveCount(0);
@@ -183,8 +190,8 @@ test("student can exit even when the answer acceptance acknowledgement has not a
 test("continuous dialogue keeps navigation and chat available when the last point is skipped or mastered", async ({ page }) => {
   const commands = await setup(page, false, false, false, true);
   await page.getByRole("button", { name: "先跳过此知识点" }).click();
-  expect(commands.at(-1)).toMatchObject({ type: "next_point", payload: { taskId: "task-1" } });
   await expect(page.getByRole("log")).toContainText("先跳过，课后可以从卡住的步骤继续。");
+  expect(commands.at(-1)).toMatchObject({ type: "next_point", payload: { taskId: "task-1" } });
   await expect(page.getByRole("textbox")).toBeEnabled();
   await page.getByRole("button", { name: "结束本课并查看反馈", exact: true }).click();
   await page.getByRole("button", { name: "继续巩固", exact: true }).click();
@@ -197,6 +204,7 @@ test("continuous dialogue keeps navigation and chat available when the last poin
     "next_point", "finish", "continue_after_class", "postclass_answer",
   ]);
   await page.getByRole("button", { name: "退出巩固并保留进度" }).click();
+  await page.getByText("查看本课知识点情况", { exact: false }).click();
   await expect(page.getByRole("region", { name: "本课学习反馈" })).toContainText("2 个已掌握");
   await page.getByText("查看下课时的反馈", { exact: true }).click();
   await expect(page.getByRole("region", { name: "下课时的学习反馈" })).toContainText("1 个待巩固");

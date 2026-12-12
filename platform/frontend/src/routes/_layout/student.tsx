@@ -120,6 +120,7 @@ function CourseCard({
   const published = useQuery<PublishedContent>({
     queryKey: ["published-content", course.id],
     queryFn: () => api(`/courses/${course.id}/published-content`),
+    retry: 1,
     refetchInterval: 15000,
   });
   const packageData = published.data?.knowledgePackage;
@@ -160,6 +161,24 @@ function CourseCard({
             <PlayCircle className="mr-2 size-4" />
             {opening ? "正在进入…" : "进入学习"}
           </Button>
+        ) : published.isError ? (
+          <div className="flex items-center gap-2">
+            <span role="alert" className="text-sm text-destructive">
+              课程资料加载失败
+            </span>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={published.isFetching}
+              onClick={() => void published.refetch()}
+            >
+              {published.isFetching ? "正在重试…" : "重试"}
+            </Button>
+          </div>
+        ) : published.isPending ? (
+          <p role="status" className="text-sm text-muted-foreground">
+            正在加载课程资料…
+          </p>
         ) : (
           <p className="inline-flex items-center gap-2 rounded-xl bg-muted/60 px-4 py-2 text-sm text-muted-foreground">
             <Hourglass className="size-4" />

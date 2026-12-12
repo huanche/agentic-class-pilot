@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 
 /** A group accepts partial answers; grading is always performed by the server. */
-export default function QuestionGroup({ group, busy, onSubmit }) {
+export default function QuestionGroup({ group, busy, selectableWhileBusy = false, onSubmit }) {
   const [answers, setAnswers] = useState({});
   const [questionIndex, setQuestionIndex] = useState(0);
   useEffect(() => { setAnswers({}); setQuestionIndex(0); }, [group?.id]);
@@ -18,7 +18,7 @@ export default function QuestionGroup({ group, busy, onSubmit }) {
     {multiple && <p>第 {questionIndex + 1} / {group.questions.length} 题 · 可在下方输入框随时向 AI 提问。</p>}
     {[question].map((question) => {
       const result = results[question.id];
-      return <fieldset className="question-group__question" key={question.id} disabled={busy || Boolean(result)}>
+      return <fieldset className="question-group__question" key={question.id} disabled={(busy && !selectableWhileBusy) || Boolean(result)}>
         <legend>{multiple && `${questionIndex + 1}. `}{question.prompt}</legend>
         {question.options.map((option, choice) => <label className="question-group__option" key={choice}>
           <input type="radio" name={`question-${group.id}-${question.id}`} value={choice}

@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import secrets
+from contextlib import nullcontext
 
 from backend.infrastructure import database
 from backend.infrastructure import persistence
@@ -52,9 +53,9 @@ def check_access(record, context):
         raise RecordConflict("CONTENT_CHANGED", "课时发布信息已变化，请从课时列表重新进入")
 
 
-def accept(sid, command, context, validate):
+def accept(sid, command, context, validate, _connection=None):
     digest = hashlib.sha256(_json(command).encode()).hexdigest()
-    with database._db() as connection:
+    with (nullcontext(_connection) if _connection is not None else database._db()) as connection:
         record = persistence.lock_record(connection, sid)
         check_access(record, context)
         existing = _command(connection, sid, command["commandId"])
@@ -118,8 +119,8 @@ def accept(sid, command, context, validate):
         return _command(connection, sid, command["commandId"])
 
 
-def claim(sid, command_id):
-    with database._db() as connection:
+def claim(sid, command_id, _connection=None):
+    with (nullcontext(_connection) if _connection is not None else database._db()) as connection:
         record = persistence.lock_record(connection, sid)
         command = _command(connection, sid, command_id)
         if not command or command["status"] not in {"pending", "processing"}:
@@ -184,6 +185,24 @@ def fail(sid, command_id, token, failure):
                            (_json(failure), sid, command_id, token))
 
 
+def cancel(sid, command_id):
+    """Cancel a command while preserving the accepted session version."""
+    with database._db() as connection:
+        record = persistence.lock_record(connection, sid)
+        command = _command(connection, sid, command_id)
+        if not command:
+            return None
+        if command["status"] == "completed":
+            return {"status": "completed", "command": command}
+        if command["status"] == "cancelled":
+            return {"status": "cancelled", "command": command}
+        connection.execute("UPDATE student.student_commands SET status='cancelled',base_state='{}',"
+                           "claim_token=NULL,lease_until=NULL,updated_at=now() "
+                           "WHERE session_key=%s AND command_id=%s", (sid, command_id))
+        command.update(status="cancelled", token=None, live=False)
+        return {"status": "cancelled", "command": command}
+
+
 def complete_reset(sid, command_id, token, fresh):
     with database._db() as connection:
         unlocked = scope(sid)
@@ -245,3 +264,16 @@ def finish_sync(event_id, token, success):
         connection.execute("UPDATE student.pending_progress_sync SET status=%s,claim_token=NULL,lease_until=NULL,"
                            "next_retry_at=now()+interval '30 seconds' WHERE event_id=%s AND claim_token=%s",
                            ("completed" if success else "pending", event_id, token))
+
+
+def accept_and_claim(sid, command, context, validate):
+    # Keep acceptance and lease reservation in one transaction so recovery cannot observe pending.
+    with database._db() as connection:
+        accept(sid, command, context, validate, _connection=connection)
+        claimed = claim(sid, command["commandId"], _connection=connection)
+        if not claimed:
+            raise RecordConflict("COMMAND_BUSY", "command could not be claimed")
+        # Previously accepted commands can bypass accept's validation, including after an upgrade.
+        validate(claimed["base"], command["type"], command["payload"])
+        return claimed
+

@@ -6,8 +6,7 @@ import { restoreStudentSession } from "./session-recovery.mjs";
 import { createSessionBrowser } from "./session-browser.mjs";
 import { requestSession } from "./session-http.mjs";
 
-const routes = { start_discussion: "discussion", finish: "end", continue_after_class: "postclass/start",
-  reset_lesson: "reset", retry_preparation: "prepare" };
+const routes = { finish: "end", reset_lesson: "reset", retry_preparation: "prepare" };
 
 export function createLearningSession({ request = requestSession, storage = () => globalThis.localStorage,
   setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = id => clearTimeout(id),
@@ -18,6 +17,10 @@ export function createLearningSession({ request = requestSession, storage = () =
   let session = null, catalog = [], selected = null, screen = "loading", platformUrl = "";
   let courseId = "", userId = "", courseKey = "demo", demo = false, busy = false, error = "", connectionError = "";
   let errorVersion;
+  let streamingReply = null;
+  let activeStreamCommand = null;
+  let streamingToolCards = [], debugEnabled = false, debugTraces = [];
+  let streamScreen;
   let epoch = 0, abort = new AbortController(), timer, refreshInFlight;
   let stableLesson, stableLessonKey;
   let current = project();
@@ -31,14 +34,24 @@ export function createLearningSession({ request = requestSession, storage = () =
     const lessonKey = JSON.stringify([lesson, session?.videoRevision]);
     if (lessonKey === stableLessonKey) lesson = stableLesson;
     else { stableLesson = lesson; stableLessonKey = lessonKey; }
-    return { ...(session || {}), userId, screen, courses, course, lesson, platformUrl, busy, error, connectionError,
+    return { ...(session || {}), userId, screen: streamingReply && streamScreen ? streamScreen : screen,
+      courses, course, lesson, platformUrl, busy, error, connectionError, streamingReply,
       messages: session?.messages || [], postclassMessages: session?.postclassMessages || [],
+      streamingToolCards, debugEnabled, debugTraces, stopping: Boolean(activeStreamCommand?.stop),
       flowVersion: session?.flowVersion || "legacy_recall_v3",
       preparation: session?.preparation || "idle", allowedCommands: session?.allowedCommands || [] };
   }
   function emit() { current = project(); for (const listener of listeners) listener(current); }
   function stopTimer() { if (timer !== undefined) clearTimer(timer); timer = undefined; }
-  function cancel() { stopTimer(); abort.abort(); abort = new AbortController(); epoch++; refreshInFlight = null; }
+  function clearStream() {
+    streamingReply = null; activeStreamCommand = null; streamScreen = undefined;
+    streamingToolCards = [];
+  }
+  function clearDebug() { debugEnabled = false; debugTraces = []; }
+  function cancel() {
+    stopTimer(); abort.abort(); abort = new AbortController(); epoch++;
+    refreshInFlight = null; clearStream(); clearDebug();
+  }
   function ticket() { return { epoch, signal: abort.signal }; }
   function valid(t) { return t.epoch === epoch && !t.signal.aborted; }
   function schedule(delay = pollMs) {
@@ -79,10 +92,14 @@ export function createLearningSession({ request = requestSession, storage = () =
     try {
       const result = await work(t);
       if (!valid(t)) return current;
+      clearStream();
       if (result?.sessionId) adopt(result, t, { target });
+      busy = false;
+      emit();
       return current;
     } catch (failure) {
       if (!valid(t)) return current;
+      clearStream();
       if (failure.sessionView) adopt(failure.sessionView, t, { preserveScreen: true });
       if ([401, 403, 404].includes(failure.status)) { screen = "auth"; connectionError = ""; }
       error = failure.message; errorVersion = session?.stateVersion; emit();
@@ -113,6 +130,8 @@ export function createLearningSession({ request = requestSession, storage = () =
       if (!valid(t)) return;
       platformUrl = platform.platformUrl || ""; demo = Boolean(platform.demoEnabled);
       if (!courseId && !demo) { screen = "auth"; emit(); return; }
+      // 从课程入口进入时先显示课时列表，选择课时后再恢复该课的学习进度。
+      if (entry.fresh) return api(t, "/session/start", "POST", { course_id: courseId });
       const saved = await restoreStudentSession({
         api: (p, m, b) => api(t, p, m, b), courseId, lessonId: entry.lessonId,
         snapshot: entry.snapshot, sessionId: entry.sessionId, demo });
@@ -169,7 +188,8 @@ export function createLearningSession({ request = requestSession, storage = () =
     if (!sid) throw new Error("请先进入课时");
     const dynamic = session.flowVersion === "dynamic_dialogue_v1";
     const technical = ["begin", "retry_preparation", "replay"];
-    if (dynamic && !technical.includes(type) && !session.allowedCommands?.includes(type)) {
+    const resettingOldLesson = type === "reset_lesson" && (session.requiresLessonReset || session.historicalReadOnly);
+    if (dynamic && !resettingOldLesson && !technical.includes(type) && !session.allowedCommands?.includes(type)) {
       throw new Error("当前学习状态不允许此操作，请刷新后重试");
     }
     let target;
@@ -179,6 +199,40 @@ export function createLearningSession({ request = requestSession, storage = () =
         && screen === "postclass") target = "postclass";
     const exitScope = { lessonId: session.lessonId, generation: session.contentGeneration || 0 };
     return operate(async t => {
+      if (["start_discussion", "continue_after_class", "next_point", "previous_point",
+        "submit_answer", "postclass_answer"].includes(type)) {
+        clearDebug();
+        streamScreen = type === "start_discussion" ? "discussion" : target;
+        const payload = type === "continue_after_class" ? {} : type === "start_discussion" ? {} :
+          ["next_point", "previous_point"].includes(type) ? { taskId: action.taskId ?? session.currentTaskId ?? session.currentTaskPublic?.taskId ?? null } :
+          (action.cardId ? { text: "提交题卡作答", cardId: action.cardId, answers: action.answers, taskId: action.taskId ?? session.currentTaskId ?? session.currentTaskPublic?.taskId } : { text: action.text,
+          ...((action.taskId ?? session.currentTaskId ?? session.currentTaskPublic?.taskId) ? { taskId: action.taskId ?? session.currentTaskId ?? session.currentTaskPublic?.taskId } : {}) });
+        let active;
+        try {
+          return await client.dispatch(sid, type, payload, {
+            signal: t.signal,
+            onStreamEvent({ event, data }) {
+              if (!valid(t)) return;
+              if (event === "accepted") {
+                const { commandId, stateVersion } = data;
+                debugEnabled = data.debugEnabled === true;
+                streamingReply = { commandId, stateVersion, text: "" };
+                active = activeStreamCommand = { sid, commandId, text: action.text || "" };
+              } else if (event === "text_delta" && streamingReply) {
+                streamingReply = { ...streamingReply, text: streamingReply.text + data.delta };
+              } else if (event === "tool_card" && streamingReply && data.card) {
+                if (!streamingToolCards.some(card => card.id && card.id === data.card.id)) streamingToolCards = [...streamingToolCards, data.card];
+              } else if (event === "debug_trace" && streamingReply && debugEnabled) {
+                debugTraces = [...debugTraces, data];
+              } else return;
+              emit();
+            },
+          });
+        } finally {
+          // Keep the original operation busy until an in-flight stop has settled.
+          if (active?.stop) await active.stop.catch(() => {});
+        }
+      }
       if (type === "replay") {
         let playable = current.lesson;
         if (action.refresh || !playable?.playerUrl) {
@@ -200,9 +254,7 @@ export function createLearningSession({ request = requestSession, storage = () =
         return result;
       }
       let result;
-      if (["next_point", "previous_point"].includes(type)) result = await client.dispatch(
-        sid, type, { taskId: session.currentTaskPublic?.taskId ?? null }, { signal: t.signal });
-      else if (type === "exit_after_class") {
+      if (type === "exit_after_class") {
         try { result = await api(t, `/session/${sid}/end`, "POST"); }
         catch (failure) {
           const latest = failure.sessionView;
@@ -214,10 +266,6 @@ export function createLearningSession({ request = requestSession, storage = () =
           result = await api(t, `/session/${sid}/end`, "POST");
         }
       }
-      else if (["submit_answer", "postclass_answer"].includes(type) && action.cardId) result = await client.dispatch(
-        sid, type, { text: "提交题卡作答", cardId: action.cardId, answers: action.answers }, { signal: t.signal });
-      else if (["submit_answer", "postclass_answer"].includes(type)) result = await api(t,
-        `/session/${sid}/${type === "submit_answer" ? "message" : "postclass/message"}`, "POST", { text: action.text });
       else if (["request_help", "ask_question", "pause", "resume_activity"].includes(type)) result = await client.dispatch(
         sid, type, ["request_help", "ask_question"].includes(type) ? { text: action.text } : {}, { signal: t.signal });
       else if (routes[type]) result = await api(t, `/session/${sid}/${routes[type]}`, "POST",
@@ -228,7 +276,37 @@ export function createLearningSession({ request = requestSession, storage = () =
     }, { target, navigate: type === "exit_after_class" });
   }
 
-  return { initialize, loadLesson, dispatch, refresh, getView: () => current,
+  async function stopStreaming() {
+    const active = activeStreamCommand;
+    if (!active) return null;
+    if (active.stop) return active.stop;
+    const t = ticket();
+    active.stop = (async () => {
+      try {
+        const result = await client.abortCommand(active.sid, active.commandId, { signal: t.signal });
+        if (!valid(t)) return null;
+        if (!result.sessionView || !["cancelled", "completed"].includes(result.status)) {
+          throw new Error("无法确认停止结果，请重试");
+        }
+        const target = result.status === "completed" ? streamScreen : undefined;
+        const debug = { enabled: debugEnabled, traces: debugTraces };
+        cancel(); // Invalidate the old dispatch and close its browser stream.
+        if (result.status === "completed") {
+          debugEnabled = debug.enabled;
+          debugTraces = debug.traces;
+        }
+        busy = false;
+        adopt(result.sessionView, ticket(), { target, preserveScreen: true });
+        return { ...result, restoredText: result.status === "cancelled" ? active.text : null };
+      } finally {
+        if (valid(t)) { delete active.stop; emit(); }
+      }
+    })();
+    emit();
+    return active.stop;
+  }
+
+  return { initialize, loadLesson, dispatch, refresh, stop: stopStreaming, stopStreaming, getView: () => current,
     lessonPhase: lessonId => browser.lessonPhase(courseKey, lessonId),
     subscribe(listener) {
       listeners.add(listener); listener(current); schedule();

@@ -5,6 +5,8 @@ import type { BackgroundCoursewareInput } from '@/lib/generation/background-cour
 import { isActiveCourseJob } from '@/lib/generation/background-courseware';
 import type { CourseArtifactJob } from '@/lib/course-space/types';
 import type { Scene } from '@/lib/types/stage';
+import { normalizeTrialCheckpointQuiz } from '@/lib/generation/courseware-trial';
+import { createLogger } from '@/lib/logger';
 import {
   getOutlineDurationSeconds,
   QUIZ_SECONDS_PER_QUESTION,
@@ -21,7 +23,7 @@ import { createCoursewarePerformance } from './courseware-performance';
 import { createOpenmaicCoursewareSteps, type OpenmaicContent } from './openmaic-courseware-steps';
 import { generateOpenmaicCourseware, type OpenmaicCheckpoint } from './openmaic-courseware-engine';
 import { getParallelTtsConcurrency } from './provider-config';
-import { prequeueClassroomVideo } from './classroom-video';
+import { prequeueClassroomPageVideo, prequeueClassroomVideo } from './classroom-video';
 import {
   generateTTSForClassroom,
   finalizeClassroomTtsAudio,
@@ -29,6 +31,20 @@ import {
   generateMediaForClassroom,
   replaceMediaPlaceholders,
 } from './classroom-media-generation';
+
+const log = createLogger('OpenMAIC courseware job');
+
+type PageGenerationPhase = 'content' | 'actions';
+
+class PageGenerationError extends Error {
+  constructor(
+    readonly phase: PageGenerationPhase,
+    readonly order: number,
+    cause: unknown,
+  ) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+  }
+}
 
 export async function executeOpenmaicCourseware(
   jobId: string,
@@ -40,6 +56,8 @@ export async function executeOpenmaicCourseware(
   const { input, teacherId, baseUrl } = stored;
   const { stage, outlines } = input;
   const signal = controller.signal;
+  const hasDeferredMedia =
+    input.enableMedia && outlines.some((outline) => outline.mediaGenerations?.length);
   const concurrency = Math.max(
     1,
     Math.min(4, Number(process.env.COURSEWARE_CONTENT_PREFETCH) || 2),
@@ -51,6 +69,7 @@ export async function executeOpenmaicCourseware(
   });
   let release: (() => void) | undefined;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
+  let earlyVideoWork: Promise<void> | undefined;
   let scenes: Scene[] = [];
   const check = async () => {
     signal.throwIfAborted();
@@ -108,21 +127,40 @@ export async function executeOpenmaicCourseware(
         ? await fetchPlatformUserModelConfig(teacherId)
         : undefined;
     const steps = createOpenmaicCoursewareSteps(input, config, requestHeaders);
-    const retry = <T>(
-      phase: string,
+    const retry = async <T>(
+      phase: PageGenerationPhase,
       order: number,
       work: (callSignal: AbortSignal) => Promise<T>,
       callSignal: AbortSignal,
-    ) =>
-      withGenerationRetry(() => metrics.measure(phase, () => work(callSignal), order), {
-        maxRetries: 2,
-        label: `${jobId} ${phase} ${order}`,
-        signal: callSignal,
-      });
+    ) => {
+      try {
+        return await withGenerationRetry(
+          (attempt) => metrics.measure(phase, () => work(callSignal), order, attempt),
+          {
+            maxRetries: 2,
+            label: `${jobId} ${phase} ${order}`,
+            signal: callSignal,
+            onRetry: ({ attempt, maxAttempts, nextDelayMs }) =>
+              log.warn('Retrying page generation', {
+                jobId,
+                order,
+                phase,
+                attempt,
+                maxAttempts,
+                nextDelayMs,
+              }),
+          },
+        );
+      } catch (error) {
+        callSignal.throwIfAborted();
+        throw new PageGenerationError(phase, order, error);
+      }
+    };
     await generateOpenmaicCourseware({
       outlines,
       completed: scenes,
       concurrency,
+      overlapNarration: Boolean(stage.coursewareTrial && input.enableTTS),
       signal,
       services: {
         content: (outline, callSignal) =>
@@ -140,6 +178,11 @@ export async function executeOpenmaicCourseware(
               await fs.readFile(checkpointPath(order), 'utf8'),
             ) as OpenmaicCheckpoint<OpenmaicContent>;
             const outline = outlines.find((page) => page.order === order);
+            // Older builds could save model quiz output without checking it before assembly.
+            if (outline?.checkpointFor && !checkpoint.scene) {
+              const content = normalizeTrialCheckpointQuiz(checkpoint.content);
+              return content ? { content } : {};
+            }
             // Older high-fidelity runs cached a PPT canvas even for quiz/interactive/PBL
             // outlines. Rebuild only that unassembled content; keep saved pages and
             // valid content/actions checkpoints so retry does not repeat their work.
@@ -207,7 +250,6 @@ export async function executeOpenmaicCourseware(
                   concurrency: getParallelTtsConcurrency(),
                   signal,
                   failFast: !stage.coursewareTrial,
-                  trialNarration: Boolean(stage.coursewareTrial),
                   isolateAudio: true,
                   recordUsage: true,
                   cacheScope: teacherId,
@@ -264,6 +306,23 @@ export async function executeOpenmaicCourseware(
             controller.abort();
             signal.throwIfAborted();
           }
+          if (
+            stage.coursewareTrial &&
+            input.enableTTS &&
+            !hasDeferredMedia &&
+            scene.type === 'slide' &&
+            scenes.length < outlines.length &&
+            !earlyVideoWork
+          ) {
+            earlyVideoWork = prequeueClassroomPageVideo(
+              stage.id,
+              teacherId,
+              baseUrl,
+              scene.id,
+            ).finally(() => {
+              earlyVideoWork = undefined;
+            });
+          }
         },
         discard: async (scene) => {
           // A snapshot may have committed even if writing its artifact failed.
@@ -273,8 +332,9 @@ export async function executeOpenmaicCourseware(
         },
       },
     });
+    await earlyVideoWork;
     await check();
-    if (input.enableMedia && outlines.some((outline) => outline.mediaGenerations?.length)) {
+    if (hasDeferredMedia) {
       const mediaOutlines = outlines.map((outline) => ({
         ...outline,
         mediaGenerations: outline.mediaGenerations?.filter((request) =>
@@ -336,17 +396,36 @@ export async function executeOpenmaicCourseware(
         .catch(() => undefined);
     }
   } catch (error) {
+    const failure = error instanceof PageGenerationError ? error : undefined;
+    const message = error instanceof Error ? error.message : String(error);
+    if (failure)
+      log.warn('Page generation failed', { jobId, order: failure.order, phase: failure.phase });
     await mutateCourseJob(jobId, (job) =>
       isActiveCourseJob(job.status)
         ? {
             ...job,
             status: 'failed',
             message: '生成中断，已完成页面保留，可重试未完成步骤',
-            error: error instanceof Error ? error.message : String(error),
+            error: failure ? `第 ${failure.order} 页生成失败。 ${message}` : message,
+            ...(failure &&
+              job.backgroundGeneration && {
+                backgroundGeneration: {
+                  ...progress(job, failure.phase),
+                  failedPages: [
+                    {
+                      order: failure.order,
+                      title: outlines.find((page) => page.order === failure.order)?.title ?? '',
+                      message,
+                      issues: [message],
+                    },
+                  ],
+                },
+              }),
           }
         : job,
     ).catch(() => undefined);
   } finally {
+    await earlyVideoWork;
     if (heartbeat) clearInterval(heartbeat);
     release?.();
     await mutateCourseJob(jobId, (job) =>

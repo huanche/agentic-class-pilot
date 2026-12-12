@@ -896,6 +896,8 @@ body::before {
 .conversation-history > summary { padding: 16px; cursor: pointer; font-weight: 600; }
 .conversation-history .conversation-log { max-height: 420px; padding: 16px; }
 .lesson-feedback { width: 100%; text-align: left; margin-top: 28px; }
+.knowledge-feedback__content { max-height: 420px; overflow-y: auto; scrollbar-gutter: stable; padding: 0 16px 16px; overscroll-behavior-y: contain; }
+.knowledge-feedback__content .lesson-feedback { margin-top: 0; }
 .lesson-feedback h4 { margin: 0 0 12px; font-size: 21px; }
 .lesson-feedback__summary { color: var(--text-2); line-height: 1.8; }
 .lesson-feedback__list { display: grid; gap: 16px; margin-top: 22px; }
@@ -1858,3 +1860,9 @@ body::before { background: none; }
 @media (max-width: 780px) {
   .join-fab { right: 16px; bottom: 16px; }
 }
+.tool-micro-card { margin: 10px 0; padding: 10px 12px; border: 1px solid var(--brand-border); border-radius: 10px; background: var(--brand-soft); font-size: 13px; }
+.tool-micro-card strong { display: block; margin-top: 3px; }
+.debug-trace-drawer { max-height: 30%; overflow: auto; margin-top: 10px; border-top: 1px solid var(--hairline); font-size: 12px; }
+.debug-trace-drawer summary { cursor: pointer; padding: 6px 0; color: var(--text-2); }
+.debug-trace { padding: 6px; border-top: 1px solid var(--hairline); }
+.debug-trace pre { margin: 4px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }

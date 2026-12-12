@@ -106,9 +106,8 @@ test("new device reconstructs the durable pending command from authenticated his
     expectedStateVersion: 4, contentGeneration: 2, status: "pending" };
   const { client, calls } = fixture({ initial: { pendingSubmission: submission }, request: async () => done });
   assert.deepEqual(await load(client), view);
-  assert.equal(calls[1].body.commandId, "original-id");
-  assert.equal(calls[1].body.expectedStateVersion, 4);
-  assert.equal(calls[1].body.payload.text, "original answer");
+  assert.equal(calls[1].path, "/session/s/commands/original-id/status");
+  assert.deepEqual(calls[1].body, {});
 });
 
 test("version conflict refreshes the view and never automatically replays an answer", async () => {

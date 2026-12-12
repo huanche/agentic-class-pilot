@@ -60,7 +60,7 @@ export function createLearningClient({ request, storage = () => globalThis.local
     check();
     let receipt;
     const accepted = views.get(sid)?.pendingSubmission?.commandId === command.commandId;
-    if (requestedType === "postclass_answer" && command.type === "submit_answer" && !accepted) {
+    if (!options.recover && requestedType === "postclass_answer" && command.type === "submit_answer" && !accepted) {
       // A lost response can leave a completed command in browser storage.
       try {
         receipt = await commandStatus(sid, command.commandId, options);
@@ -76,7 +76,9 @@ export function createLearningClient({ request, storage = () => globalThis.local
       check();
     }
     try {
-      if (command.type === "reset_lesson") {
+      if (options.recover) {
+        receipt = await commandStatus(sid, command.commandId, options);
+      } else if (command.type === "reset_lesson") {
         const { commandId, expectedStateVersion, contentGeneration } = command;
         try {
           receipt = await request(`/session/${sid}/reset`, "POST",
@@ -86,15 +88,54 @@ export function createLearningClient({ request, storage = () => globalThis.local
           check();
           receipt = await request(`/session/${sid}/commands`, "POST", { ...command }, options);
         }
+      } else if ((!receipt || receipt.status === "failed") && options.onStreamEvent
+          && (["start_discussion", "next_point", "previous_point", "continue_after_class"].includes(command.type)
+            || ["submit_answer", "postclass_answer"].includes(command.type))) {
+        let terminal;
+        try {
+          terminal = await request(`/session/${sid}/commands/stream`, "POST", command, {
+            ...options,
+            onStreamEvent(frame) {
+              if (!options.signal?.aborted && frame.data.commandId === command.commandId) options.onStreamEvent(frame);
+            },
+          });
+        } catch (streamError) {
+          check();
+          if (streamError.code !== "STREAM_INTERRUPTED" && streamError.code !== "COMMAND_RESULT_UNKNOWN") throw streamError;
+          try {
+            receipt = await commandStatus(sid, command.commandId, options);
+          } catch (statusError) {
+            if (statusError.status === 404 && statusError.code === "COMMAND_NOT_FOUND") throw streamError;
+            throw statusError;
+          }
+        }
+        check();
+        if (terminal?.event) {
+          const { event, data } = terminal;
+          if (data.commandId !== command.commandId) throw new Error("回复与当前命令不匹配，请刷新后重试");
+          receipt = { ...data, status: data.status || event };
+          if (event === "error") {
+            const error = new Error(data.detail || "导师回复失败，请重试");
+            error.code = data.code;
+            error.retryable = data.retryable;
+            const previous = views.get(sid);
+            error.sessionView = observe(data.sessionView || { ...previous, stateVersion: data.stateVersion });
+            if (!data.retryable && read(sid)?.commandId === command.commandId) save(sid, null);
+            throw error;
+          }
+        } else if (terminal) receipt = terminal;
       } else if (!receipt || receipt.status === "failed") {
         receipt = await request(`/session/${sid}/commands`, "POST", { ...command }, options);
       }
     } catch (error) {
+      check();
       if (!error.commandResult) {
+        if (error.sessionView) throw error;
         if (["VERSION_CONFLICT", "CONTENT_CHANGED", "TASK_CHANGED", "COMMAND_CANCELLED", "SESSION_RESET"].includes(error.code)) {
-          save(sid, null);
+          if (read(sid)?.commandId === command.commandId) save(sid, null);
           // Refresh the authoritative task; never replay the old answer against a new task.
           const latest = await request(`/session/${sid}`, "GET", undefined, options).catch(() => null);
+          check();
           if (latest) error.sessionView = observe(latest);
         }
         throw error;
@@ -141,6 +182,15 @@ export function createLearningClient({ request, storage = () => globalThis.local
     return command;
   }
   return {
+    async abortCommand(sid, commandId, options = {}) {
+      const response = await request(`/session/${sid}/commands/${commandId}/abort`, "POST", {}, options);
+      options.signal?.throwIfAborted();
+      if (response.sessionView && ["cancelled", "completed"].includes(response.status)) {
+        if (read(sid)?.commandId === commandId) save(sid, null);
+        observe(response.sessionView);
+      }
+      return response;
+    },
     setIdentity(id) {
       if (id !== userId) { views.clear(); pending.clear(); inFlight.clear(); }
       userId = id || "";
@@ -162,21 +212,16 @@ export function createLearningClient({ request, storage = () => globalThis.local
       const incoming = await request(path, method, body, options);
       options.signal?.throwIfAborted();
       const loaded = observe(incoming);
-      const submission = loaded?.pendingSubmission;
-      if (submission && ["pending", "processing"].includes(submission.status) && userId) {
-        try { return await submit(loaded.sessionId, read(loaded.sessionId), options); }
-        catch (error) { if ([401, 403].includes(error.status)) throw error; return error.sessionView || loaded; }
-      }
       const saved = loaded?.sessionId && read(loaded.sessionId);
-      if (saved && !submission && userId) {
-        // An acknowledgement may have been lost even though the server already finished.
-        try {
-          const receipt = await commandStatus(loaded.sessionId, saved.commandId, options);
+      const submission = loaded?.pendingSubmission;
+      if (saved && userId && (!submission || ["pending", "processing"].includes(submission.status))) {
+        // A reload or lost acknowledgement should observe the same command by ID.
+        try { return await submit(loaded.sessionId, saved, { ...options, recover: true }); }
+        catch (error) {
           options.signal?.throwIfAborted();
-          if (["completed", "cancelled"].includes(receipt.status)
-              && read(loaded.sessionId)?.commandId === saved.commandId) save(loaded.sessionId, null);
-          return observe(receipt.sessionView || loaded);
-        } catch (error) { if ([401, 403].includes(error.status)) throw error; /* Keep the saved submission until confirmed. */ }
+          if ([401, 403].includes(error.status)) throw error;
+          return error.sessionView || loaded;
+        }
       }
       return loaded;
     },

@@ -7,6 +7,9 @@ import { requestSession } from "../integration/session-http.mjs";
 import LessonFeedback from "./LessonFeedback";
 import QuestionGroup from "./QuestionGroup";
 import LessonProgress, { STAGE_TITLES } from "./LessonProgress";
+import SafeMarkdown from "./SafeMarkdown";
+import ToolMicroCard from "./ToolMicroCard";
+import DebugTraceDrawer from "./DebugTraceDrawer";
 
 function conversationTimeline(messages, groups) {
   const groupsById = new Map(groups.map(group => [group.id, group]));
@@ -60,6 +63,7 @@ export default function StudentApp() {
     flowVersion, progressSummary, videoUpdated, allowedCommands, activityStatus } = learning;
   const phase = learning.screen;
   const busy = learning.busy;
+  const streamingReply = learning.streamingReply;
   const dynamicFlow = flowVersion === "dynamic_dialogue_v1";
   const typedFlow = Boolean(learning.typedTeaching);
   const continuousDialogue = Boolean(learning.continuousDialogue);
@@ -74,34 +78,53 @@ export default function StudentApp() {
   const messages = [...learning.messages, ...(extra && phase === "discussion" && learning.messages.length <= extra.count ? [extra] : [])];
   const postclassMessages = [...learning.postclassMessages, ...(extra && phase === "postclass" && learning.postclassMessages.length <= extra.count ? [extra] : [])];
   const showTopics = phase === "discussion" || (phase === "postclass" && (postclassStage === "remediation" || continuousDialogue));
-  const allGroups = typedFlow ? learning.questionGroups || [] : [];
+  const savedGroups = typedFlow ? learning.questionGroups || [] : [];
+  const streamingGroups = new Map(learning.streamingToolCards.filter(card => card.kind === "question_card" && card.group)
+    .map(card => [card.cardId, card.group]));
+  const groupsById = new Map([...savedGroups.map(group => [group.id, group]), ...streamingGroups]);
+  const allGroups = [...groupsById.values()];
   const postclassGroupIds = new Set(postclassMessages.map(message => message.cardId));
   const afterGroups = allGroups.filter(group => group.phase === "postclass" || group.active || postclassGroupIds.has(group.id));
   const afterGroupIds = new Set(afterGroups.map(group => group.id));
-  const groupsById = new Map(allGroups.map(group => [group.id, group]));
   const classroomItems = conversationTimeline(messages.filter(message => !message.phase?.startsWith("postclass-")),
     allGroups.filter(group => group.phase !== "postclass" && !(phase === "postclass" && afterGroupIds.has(group.id))));
   const afterItems = phase === "postclass"
     ? conversationTimeline(postclassMessages, afterGroups).map(item => ({ ...item, key: `after-${item.key}`, afterClass: true }))
     : [];
   const conversationItems = phase === "postclass" && !showTopics ? afterItems : [...classroomItems, ...afterItems];
-  const { sections: topicSections, active: activeTopic } = conversationTopics(conversationItems.map(item => ({
-    ...item, pointId: groupsById.get(item.message?.cardId)?.point_id,
-  })), learning);
-  const historyItems = conversationTimeline(messages, typedFlow ? learning.questionGroups || [] : []);
+  const streamFocus = learning.streamingToolCards.findLast(card => card.kind === "focus_moved");
+  const streamMastery = learning.streamingToolCards.filter(card => card.kind === "mastery_unlocked");
+  const topicItems = conversationItems.map(item => ({
+    ...item, pointId: item.message?.pointId || groupsById.get(item.message?.cardId)?.point_id,
+  }));
+  if (streamFocus?.toPointId) {
+    topicItems.push({ key: "streaming", pointId: streamFocus.toPointId, afterClass: phase === "postclass" });
+  }
+  const { sections: topicSections, active: activeTopic } = conversationTopics(topicItems, streamFocus
+    ? { ...learning, currentTaskPublic: { topicId: streamFocus.toPointId } } : learning);
+  const historyItems = conversationTimeline(messages, savedGroups);
   const [input, setInput] = useState("");
+  const [replyPending, setReplyPending] = useState(false);
+  const inputRef = useRef("");
+  const sendVersion = useRef(0);
   const draftKey = learning.userId && learning.sessionId
     ? `student_draft:${learning.userId}:${learning.sessionId}` : "";
   useEffect(() => {
-    try { setInput(draftKey ? localStorage.getItem(draftKey) || "" : ""); }
-    catch { setInput(""); }
+    sendVersion.current++;
+    try { inputRef.current = draftKey ? localStorage.getItem(draftKey) || "" : ""; }
+    catch { inputRef.current = ""; }
+    setInput(inputRef.current);
     setOptimistic(null);
+    setReplyPending(false);
   }, [draftKey]);
   function editInput(text) {
+    inputRef.current = text;
     setInput(text);
-    try { if (draftKey) localStorage.setItem(draftKey, text); } catch {}
+    try {
+      if (draftKey && text) localStorage.setItem(draftKey, text);
+      else if (draftKey) localStorage.removeItem(draftKey);
+    } catch {}
   }
-  const [replyPending, setReplyPending] = useState(false);
   const [localError, setError] = useState("");
   const error = localError || learning.error;
   const [replayError, setReplayError] = useState("");
@@ -181,8 +204,13 @@ export default function StudentApp() {
   }, [controller]);
 
   useEffect(() => {
-    if (["submit_answer", "postclass_answer", "ask_question"].includes(learning.pendingSubmission?.type)
-        && learning.pendingSubmission?.payload?.text) setInput(learning.pendingSubmission.payload.text);
+    const pending = learning.pendingSubmission;
+    if (!inputRef.current && pending?.status === "failed"
+        && ["submit_answer", "postclass_answer", "ask_question"].includes(pending.type)
+        && !pending.payload?.cardId && pending.payload?.text) {
+      inputRef.current = pending.payload.text;
+      setInput(inputRef.current);
+    }
   }, [learning.pendingSubmission?.commandId]);
 
   useEffect(() => {
@@ -309,15 +337,32 @@ export default function StudentApp() {
     event?.preventDefault();
     if (!input.trim() || busy || (dynamicFlow && !can(type)) || (phase === "discussion" && agentStage === "wrapup" && !reviewingCard && !continuousDialogue)) return;
     const text = input.trim();
-    setInput(""); setReplyPending(true); setError("");
+    const version = ++sendVersion.current;
+    editInput(""); setReplyPending(true); setError("");
     setOptimistic({ role: "student", text, screen: phase, sessionId: learning.sessionId,
       count: phase === "postclass" ? learning.postclassMessages.length : learning.messages.length });
-    try {
-      await controller.dispatch({ type, text });
-      try { if (draftKey) localStorage.removeItem(draftKey); } catch {}
+    try { await controller.dispatch({ type, text }); }
+    catch (err) {
+      if (version === sendVersion.current) {
+        if (!inputRef.current) editInput(text);
+        if (controller.getView().error !== err.message) setError(err.message);
+      }
+    } finally {
+      if (version === sendVersion.current) { setOptimistic(null); setReplyPending(false); }
     }
-    catch (err) { setInput(text); if (controller.getView().error !== err.message) setError(err.message); }
-    finally { setOptimistic(null); setReplyPending(false); }
+  }
+
+  async function stopStreaming() {
+    const version = sendVersion.current;
+    setError("");
+    try {
+      const result = await controller.stopStreaming();
+      if (!result || version !== sendVersion.current) return;
+      if (result.status === "cancelled" && result.restoredText && !inputRef.current) editInput(result.restoredText);
+      setOptimistic(null); setReplyPending(false);
+    } catch (failure) {
+      if (version === sendVersion.current) setError(failure.message);
+    }
   }
 
   async function help(text) {
@@ -345,6 +390,9 @@ export default function StudentApp() {
   async function resetLesson() {
     if (await perform("reset_lesson")) setShowResetConfirm(false);
   }
+
+  const lessonReset = <div className="lesson-reset"><button className="btn btn--reset" type="button" disabled={busy} onClick={() => setShowResetConfirm(true)}>重置本课学习进度</button>{showResetConfirm && <div className="lesson-reset__confirm" role="group" aria-label="确认重置本课学习进度"><p>确定重新学习「{lesson?.title}」吗？本课的对话、知识点掌握情况和反馈将被删除，其他课时不受影响。此操作无法撤销。</p><div><button className="btn btn--ghost" type="button" disabled={busy} onClick={() => setShowResetConfirm(false)}>取消</button><button className="btn btn--reset-confirm" type="button" disabled={busy} onClick={resetLesson}>{busy ? "正在重置…" : "确认重置本课"}</button></div></div>}</div>;
+  const requiresLessonReset = learning.requiresLessonReset === true;
 
   return <main className="app">
     {videoUpdated && <p role="status">教师已更新本课教学视频，旧学习记录已清除，请从新版视频重新开始学习。</p>}
@@ -399,18 +447,23 @@ export default function StudentApp() {
             if (section === "reinforce" && !links && agentStage !== "reinforce" && phase !== "postclass") return null;
             return <section key={section}>
               <h3>{section === "recall" ? "逐点学习" : "补强未掌握点"}</h3>
-              {links ? <ul>{Array.from(links.values(), ({ title, anchor }) => <li key={anchor}>
+              {links ? <ul>{Array.from(links.values(), ({ topic, title, anchor }) => <li key={anchor}>
                 <button type="button" aria-current={selectedTopic === anchor ? "location" : undefined}
-                  onClick={() => jumpToTopic(anchor)}>{title}</button>
+                  onClick={() => jumpToTopic(anchor)}>{title}
+                  {streamMastery.some(card => card.pointId === topic) && <span> · 已点亮掌握要求</span>}</button>
               </li>)}</ul> : <p>有对应对话后会显示在这里</p>}
             </section>;
           })}
         </div>
       </nav>}
       <div className="view__body classroom-content">
-      {phase === "video" && <div className="stage stage--video"><div className="video"><div className="video-player-slot" ref={playerSlot} aria-label="视频播放器挂载区域" /><div className="video-player-actions"><p className="video-player-status">{videoEnded ? "视频播放完毕，可以进入复述与讨论。" : "视频尚未播放完，提前进入下一阶段时会再次确认。"}</p><button className="btn btn--primary" type="button" disabled={busy || preparation === "pending"} onClick={preparation === "error" ? retryPreparation : requestDiscussion}>{preparation === "pending" ? "复述与讨论准备中…" : preparation === "error" ? "重试准备复述与讨论" : "进入复述与讨论 →"}</button>{continuousDialogue && ["ready", "partial"].includes(preparation) && <button className="btn btn--ghost" type="button" disabled={busy} onClick={end}>结束本课并查看反馈</button>}{preparation === "error" && preparationError && <p role="alert">{preparationError}{preparationRequestId && `（问题编号：${preparationRequestId}）`}</p>}</div>{showVideoAdvanceConfirm && !videoEnded && <div className="video-advance-confirm" role="alert"><strong>视频还没有播放完</strong><p>现在进入复述与讨论会跳过剩余的视频内容，是否确定进入下一阶段？</p><div className="video-advance-confirm__actions"><button className="btn btn--ghost" type="button" disabled={busy} onClick={() => setShowVideoAdvanceConfirm(false)}>继续观看视频</button><button className="btn btn--primary" type="button" disabled={busy} onClick={goDiscussion}>{busy ? "正在进入…" : "确定进入复述与讨论"}</button></div></div>}</div></div>}
+      {requiresLessonReset && <div className="stage">
+        <p role="alert">课堂已升级，请重置本课重新开始。</p>
+        {lessonReset}
+      </div>}
+      {!requiresLessonReset && phase === "video" && <div className="stage stage--video"><div className="video"><div className="video-player-slot" ref={playerSlot} aria-label="视频播放器挂载区域" /><div className="video-player-actions"><p className="video-player-status">{videoEnded ? "视频播放完毕，可以进入复述与讨论。" : "视频尚未播放完，提前进入下一阶段时会再次确认。"}</p><button className="btn btn--primary" type="button" disabled={busy || preparation === "pending"} onClick={preparation === "error" ? retryPreparation : requestDiscussion}>{preparation === "pending" ? "复述与讨论准备中…" : preparation === "error" ? "重试准备复述与讨论" : "进入复述与讨论 →"}</button>{continuousDialogue && ["ready", "partial"].includes(preparation) && <button className="btn btn--ghost" type="button" disabled={busy} onClick={end}>结束本课并查看反馈</button>}{preparation === "error" && preparationError && <p role="alert">{preparationError}{preparationRequestId && `（问题编号：${preparationRequestId}）`}</p>}</div>{showVideoAdvanceConfirm && !videoEnded && <div className="video-advance-confirm" role="alert"><strong>视频还没有播放完</strong><p>现在进入复述与讨论会跳过剩余的视频内容，是否确定进入下一阶段？</p><div className="video-advance-confirm__actions"><button className="btn btn--ghost" type="button" disabled={busy} onClick={() => setShowVideoAdvanceConfirm(false)}>继续观看视频</button><button className="btn btn--primary" type="button" disabled={busy} onClick={goDiscussion}>{busy ? "正在进入…" : "确定进入复述与讨论"}</button></div></div>}</div></div>}
       {phase === "replay" && <div className="stage stage--video"><div className="video"><div className="video-player-slot" ref={playerSlot} aria-label="课后视频播放器" /><div className="video-player-actions"><p className="video-player-status">可以按自己的节奏回看本节课。</p><button className="btn btn--primary" type="button" onClick={() => controller.dispatch({ type: "back_feedback" })}>返回学习反馈</button></div></div></div>}
-      {(phase === "discussion" || phase === "postclass") && <div className="stage stage--summary" ref={conversationStage}>
+      {!requiresLessonReset && (phase === "discussion" || phase === "postclass") && <div className="stage stage--summary" ref={conversationStage}>
         <div className="conversation-panel" style={conversationSize ? { width: conversationSize.width, marginLeft: conversationSize.left, marginRight: 0 } : undefined}>
           <div className="conversation-resize-handle conversation-resize-handle--left" role="separator" aria-label="拖动调整对话框左边缘" aria-orientation="vertical" onPointerDown={(event) => startConversationResize(event, "left")} onPointerMove={moveConversationResize} onPointerUp={() => { conversationResize.current = null; }} onPointerCancel={() => { conversationResize.current = null; }} />
           <div className="conversation-resize-handle conversation-resize-handle--right" role="separator" aria-label="拖动调整对话框右边缘" aria-orientation="vertical" onPointerDown={(event) => startConversationResize(event, "right")} onPointerMove={moveConversationResize} onPointerUp={() => { conversationResize.current = null; }} onPointerCancel={() => { conversationResize.current = null; }} />
@@ -427,22 +480,33 @@ export default function StudentApp() {
               data-anchor={item.key} data-after-class={item.afterClass || undefined} tabIndex={-1}>
               {item.message.role !== "student" && <div className="msg__avatar">AI</div>}
               <div className="msg__bubble">{item.message.role !== "student" && STAGE_TITLES[item.message.phase]
-                && <span className="msg__stage">{stageTitle(item.message.phase)}</span>}{item.message.text}</div>
+                && <span className="msg__stage">{stageTitle(item.message.phase)}</span>}
+                {item.message.role === "student" ? item.message.text : <SafeMarkdown>{item.message.text}</SafeMarkdown>}{item.message.role !== "student" && (item.message.toolCards || []).filter(card => card.kind !== "question_card" || !item.message.cardId).map((card, i) => <ToolMicroCard key={card.id || i} card={card} busy={busy} onSubmit={submitCard} />)}</div>
             </div> : <div className="msg msg--ai" data-active-card={item.group.active ? "" : undefined} key={item.key}
               data-card-id={item.group.id}
               data-anchor={item.key} data-after-class={item.afterClass || undefined} tabIndex={-1}>
               <div className="msg__avatar">AI</div>
               <div className="msg__bubble question-group__bubble"><QuestionGroup group={item.group}
+                selectableWhileBusy={streamingGroups.has(item.group.id)}
                 busy={busy || item.group.active === false || (phase === "discussion" && agentStage === "wrapup" && !reviewingCard)}
                 onSubmit={submitCard} /></div>
             </div>)}
-            {replyPending && <div className="msg msg--ai" role="status" aria-label="AI 正在回复"><div className="msg__avatar" aria-hidden="true">AI</div><div className="msg__bubble typing" aria-hidden="true"><span /><span /><span /></div></div>}
+            {(replyPending || streamingReply) && <div className="msg msg--ai" data-anchor="streaming" role="status" aria-label="AI 正在回复" tabIndex={-1}>
+              <div className="msg__avatar" aria-hidden="true">AI</div>
+              <div className="msg__bubble">
+                {learning.streamingToolCards.filter(card => card.kind !== "question_card")
+                  .map((card, i) => <ToolMicroCard key={card.id || i} card={card} busy={busy} onSubmit={submitCard} />)}
+                {streamingReply?.text ? <SafeMarkdown>{streamingReply.text}</SafeMarkdown>
+                  : <div className="typing" aria-hidden="true"><span /><span /><span /></div>}
+              </div>
+            </div>}
           </div>
-          {!continuousDialogue && (((phase === "discussion" || (dynamicFlow && phase === "postclass")) && agentStage === "wrapup" && !reviewingCard) || (typedFlow && phase === "postclass" && postclassStage !== "remediation"))
+          <DebugTraceDrawer enabled={learning.debugEnabled === true} traces={learning.debugTraces} />
+          {!streamingReply && !continuousDialogue && (((phase === "discussion" || (dynamicFlow && phase === "postclass")) && agentStage === "wrapup" && !reviewingCard) || (typedFlow && phase === "postclass" && postclassStage !== "remediation"))
             ? <div className="conversation-complete" role="status"><strong>课堂对话已完成</strong><p>{typedFlow ? "点击下方按钮查看反馈，再选择回看或继续巩固。" : "点击下方按钮查看本课反馈。还想继续学习，可以在课后回看视频或与 AI 对话。"}</p></div>
             : <form className="composer" onSubmit={event => send(event)}>
               <textarea className="composer__input" ref={composerInput} rows={1} disabled={dynamicFlow && (paused || !can(phase === "postclass" ? "postclass_answer" : "submit_answer"))} value={input} onChange={(event) => editInput(event.target.value)} onKeyDown={handleComposerKeyDown} placeholder={phase === "postclass" && postclassStage === "open" ? "自由向 AI 提问…" : "说说你的理解，或提出问题…"} aria-label="输入复述或讨论" />
-              <button className="composer__send" type="submit" disabled={busy || !input.trim() || (dynamicFlow && !can(phase === "postclass" ? "postclass_answer" : "submit_answer"))} aria-label="发送">↑</button>
+              {busy && streamingReply ? <button className="composer__send" type="button" aria-label="停止" disabled={learning.stopping} onClick={stopStreaming}>停止</button> : <button className="composer__send" type="submit" disabled={busy || !input.trim() || (dynamicFlow && !can(phase === "postclass" ? "postclass_answer" : "submit_answer"))} aria-label="发送">↑</button>}
             </form>}
           {dynamicFlow && <div className="conversation-actions" aria-label="学习操作">
             {allowedCommands.includes("request_help") && <><button className="btn btn--ghost" type="button" disabled={!can("request_help")} onClick={() => help("请给我一个提示。")}>给个提示</button><button className="btn btn--ghost" type="button" disabled={!can("request_help")} onClick={() => help("请举一个例子帮助我理解。")}>举个例子</button></>}
@@ -458,7 +522,7 @@ export default function StudentApp() {
           {phase === "discussion" && agentStage !== "wrapup" && showEarlyEndWarning && <div className="early-end-warning" role="alert"><strong>提前结束仅限测试使用</strong><p>学生请勿使用此按钮。确认后将跳过正常学习阶段，直接结束本课；尚未完成的复述和讨论会记录为未完成。</p><div className="early-end-warning__actions"><button className="btn btn--ghost" type="button" disabled={busy} onClick={() => setShowEarlyEndWarning(false)}>取消，继续学习</button><button className="btn btn--reset-confirm" type="button" disabled={busy} onClick={end}>{busy ? "正在结束…" : "确认提前结束（仅测试）"}</button></div></div>}
         </div>
       </div>}
-      {phase === "done" && <div className="stage stage--done"><div className="done done--feedback"><span className="done__check" aria-hidden="true">✓</span><p>第 {lesson?.week} 周 · 第 {lesson?.lessonNumber} 次课</p><h3 className="done__title">本节课结束</h3><LessonFeedback feedback={feedback} />
+      {phase === "done" && <div className="stage stage--done"><div className="done done--feedback"><span className="done__check" aria-hidden="true">✓</span><p>第 {lesson?.week} 周 · 第 {lesson?.lessonNumber} 次课</p><h3 className="done__title">本节课结束</h3><details className="conversation-history knowledge-feedback"><summary>查看本课知识点情况（{feedback?.points?.length || 0} 项）</summary><div className="knowledge-feedback__content" role="region" aria-label="本课知识点情况" tabIndex={0}><LessonFeedback feedback={feedback} /></div></details>
         {learning.classroomFeedback && postclassMessages.length > 0 && <details>
           <summary>查看下课时的反馈</summary>
           <LessonFeedback feedback={learning.classroomFeedback} title="下课时的学习反馈" headingId="classroom-feedback-title" />
@@ -468,13 +532,13 @@ export default function StudentApp() {
           <div className="chat conversation-log" role="log" aria-label="历史课堂与课后对话">
             {historyItems.map(item => item.kind === "message" ? <div className={`msg msg--${item.message.role === "student" ? "me" : "ai"}`} key={item.key}>
               {item.message.role !== "student" && <div className="msg__avatar">AI</div>}
-              <div className="msg__bubble"><span className="msg__stage">{String(item.message.phase || "").startsWith("postclass-") ? "课后对话" : STAGE_TITLES[item.message.phase] || "课堂对话"}</span>{item.message.text}</div>
+              <div className="msg__bubble"><span className="msg__stage">{String(item.message.phase || "").startsWith("postclass-") ? "课后对话" : STAGE_TITLES[item.message.phase] || "课堂对话"}</span>{item.message.role === "student" ? item.message.text : <SafeMarkdown>{item.message.text}</SafeMarkdown>}{item.message.role !== "student" && (item.message.toolCards || []).filter(card => card.kind !== "question_card" || !item.message.cardId).map((card, i) => <ToolMicroCard key={card.id || i} card={card} busy={busy} onSubmit={submitCard} />)}</div>
             </div> : <div className="msg msg--ai" key={item.key}>
               <div className="msg__avatar">AI</div>
               <div className="msg__bubble question-group__bubble"><QuestionGroup group={item.group} busy onSubmit={() => {}} /></div>
             </div>)}
           </div>
-        </details>}{replayError && <p className="replay-error" role="alert">暂时无法回看：{replayError}</p>}<div className="postclass-actions"><button className="btn btn--primary" type="button" disabled={busy} onClick={() => openReplay(Boolean(replayError))}>{replayLoading ? "正在获取播放信息…" : replayError ? "重试回看" : "回看视频"}</button><button className="btn btn--primary" type="button" disabled={busy} onClick={openPostclass}>{continuousDialogue && learning.afterClassComplete ? "与 AI 自由提问" : typedFlow ? "继续巩固" : postclassStage === "open" ? "与 AI 自由提问" : "继续未完成的学习"}</button><button className="btn btn--ghost" type="button" disabled={busy} onClick={() => controller.dispatch({ type: "catalog" })}>返回课时列表</button><a className="btn btn--ghost" href={`${platformUrl || "http://localhost:8088"}/student`}>返回首页</a></div><div className="lesson-reset"><button className="btn btn--reset" type="button" disabled={busy} onClick={() => setShowResetConfirm(true)}>重置本课学习进度</button>{showResetConfirm && <div className="lesson-reset__confirm" role="group" aria-label="确认重置本课学习进度"><p>确定重新学习「{lesson?.title}」吗？本课的对话、知识点掌握情况和反馈将被删除，其他课时不受影响。此操作无法撤销。</p><div><button className="btn btn--ghost" type="button" disabled={busy} onClick={() => setShowResetConfirm(false)}>取消</button><button className="btn btn--reset-confirm" type="button" disabled={busy} onClick={resetLesson}>{busy ? "正在重置…" : "确认重置本课"}</button></div></div>}</div></div></div>}
+        </details>}{replayError && <p className="replay-error" role="alert">暂时无法回看：{replayError}</p>}<div className="postclass-actions"><button className="btn btn--primary" type="button" disabled={busy} onClick={() => openReplay(Boolean(replayError))}>{replayLoading ? "正在获取播放信息…" : replayError ? "重试回看" : "回看视频"}</button>{!learning.historicalReadOnly && <button className="btn btn--primary" type="button" disabled={busy} onClick={openPostclass}>{continuousDialogue && learning.afterClassComplete ? "与 AI 自由提问" : typedFlow ? "继续巩固" : postclassStage === "open" ? "与 AI 自由提问" : "继续未完成的学习"}</button>}<button className="btn btn--ghost" type="button" disabled={busy} onClick={() => controller.dispatch({ type: "catalog" })}>返回课时列表</button><a className="btn btn--ghost" href={`${platformUrl || "http://localhost:8088"}/student`}>返回首页</a></div>{lessonReset}</div></div>}
     </div></div></section>}
     {learning.connectionError && !error && <p role="status">连接暂时中断，正在重试同步学习状态。</p>}
     {error && !replayError && phase !== "error" && <p className="new-error" role="alert">{error}</p>}
