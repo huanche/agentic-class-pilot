@@ -86,13 +86,25 @@ class PiRuntimeClient:
         try:
             async with httpx.AsyncClient(timeout=None) as client:
                 async with client.stream('POST', self.status.url + '/v1/turns/stream', json=payload, headers=h) as response:
-                    if response.status_code >= 500: raise SessionError(503, 'model runtime unavailable', code='MODEL_UNAVAILABLE')
+                    if response.status_code != 200:
+                        raise SessionError(503, "model runtime unavailable", code="MODEL_UNAVAILABLE")
                     async for line in response.aiter_lines():
                         yield line
         except SessionError: raise
         except Exception as exc:
             self.status.healthy = False
             raise SessionError(503, str(exc), code='MODEL_UNAVAILABLE') from exc
+
+    async def events(self, payload, headers):
+        event = None
+        async for line in self.stream(payload, headers):
+            if not line:
+                event = None
+            elif line.startswith("event:"):
+                event = line[6:].strip()
+            elif line.startswith("data:"):
+                data = json.loads(line[5:].strip())
+                yield event or data.pop("event", None) or data.pop("type", None), data
 
     async def abort(self, command_id: str, headers: dict | None = None) -> dict:
         """Best-effort cancellation of a turn in the Pi runtime."""

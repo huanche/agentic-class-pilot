@@ -18,18 +18,46 @@ def protected(active, monkeypatch):
         "X-Platform-User-Id": "student", "X-Platform-Course-Id": "course"}), active
 
 
-def test_same_command_is_saved_once_through_production_middleware(protected):
+def install_stream(monkeypatch):
+    runtime = main.pi_runtime_client.runtime_client
+    calls = []
+    monkeypatch.setattr(runtime, "ensure", lambda: None)
+
+    async def events(payload, _headers):
+        calls.append(payload)
+        messages = list(payload["messages"])
+        if payload["kind"] == "submit_answer":
+            messages.append({"role": "student", "text": payload["payload"]["text"], "phase": "recall",
+                             "messageId": payload["studentMessageId"]})
+        messages.append({"role": "assistant", "text": "导师回复", "phase": "recall"})
+        yield "turn_result", {"changes": {"phase": "discussion", "messages": messages}}
+
+    monkeypatch.setattr(runtime, "events", events)
+    return calls
+
+
+def test_same_command_is_saved_once_through_production_middleware(protected, monkeypatch):
+    from backend.teaching import service as teaching
+
     client, active = protected
-    body = command(active[1])
-    first = client.post("/api/session/session/commands", json=body)
+    saved = {"id": "continuous-session", "context": active[2], "courses": service.catalog(active[2]),
+             "phase": "discussion", "lessonId": "lesson", "classroomId": "room",
+             "messages": [], "preparation": "ready", "videoRevision": "continuous-revision"}
+    saved["dialogue"] = teaching.new_dialogue([{"id": "p", "title": "概念", "type": "memory",
+        "details": {"statement": "原文依据", "requiredElements": ["定义"]}}], continuous=True)
+    persistence.save(saved, 0)
+    calls = install_stream(monkeypatch)
+    body = command(saved)
+    first = client.post("/api/session/continuous-session/commands/stream", json=body)
     assert first.status_code == 200, first.text
-    version = persistence.restore("session")["stateVersion"]
-    count = len(active[3])
-    repeated = client.post("/api/session/session/commands", json=body)
-    assert repeated.status_code == 200
-    assert repeated.json()["commandId"] == first.json()["commandId"]
-    assert persistence.restore("session")["stateVersion"] == version
-    assert len(active[3]) == count
+    assert "event: completed" in first.text, first.text
+    version = persistence.restore("continuous-session")["stateVersion"]
+    receipt = client.post(f"/api/session/continuous-session/commands/{body['commandId']}/status", json={})
+    assert receipt.json()["status"] == "completed"
+    repeated = client.post("/api/session/continuous-session/commands/stream", json=body)
+    assert repeated.status_code == 409
+    assert persistence.restore("continuous-session")["stateVersion"] == version
+    assert len(calls) == 1
 
 
 def test_restart_and_foreign_account_cannot_override_database(protected):
@@ -72,15 +100,17 @@ def test_ready_after_video_poll_binds_content_in_command_without_version_conflic
     persistence.save(pending, 0)
     version = pending["stateVersion"]
     monkeypatch.setattr(published_knowledge, "read", lambda *a: {"status": "ready", "points": [
-        {"id": "p", "title": "概念", "content": "本课内容"}], "coverage": {}})
+        {"id": "p", "title": "概念", "type": "memory", "details": {
+            "statement": "本课内容", "requiredElements": ["定义"]}}], "coverage": {}})
     view = client.get("/api/session/pending")
     assert view.status_code == 200, view.text
     assert view.json()["preparation"] == "ready"
     assert persistence.restore("pending")["stateVersion"] == version
     assert persistence.restore("pending")["dialogue"] is None
     body = command(pending, kind="start_discussion")
-    entered = client.post("/api/session/pending/commands", json=body)
+    install_stream(monkeypatch)
+    entered = client.post("/api/session/pending/commands/stream", json=body)
     assert entered.status_code == 200, entered.text
-    assert entered.json()["sessionView"]["phase"] == "discussion"
+    assert "event: completed" in entered.text, entered.text
     saved = persistence.restore("pending")
     assert saved["contentRef"] and saved["phase"] == "discussion"

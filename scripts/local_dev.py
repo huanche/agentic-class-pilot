@@ -25,6 +25,7 @@ SCRIPT = Path(__file__).resolve()
 PLATFORM = ROOT / "platform"
 TEACHER = ROOT / "teacher_agent"
 STUDENT = ROOT / "student_agent"
+PI_RUNTIME = STUDENT / "pi_runtime"
 RUNTIME = ROOT / ".runtime" / "local-dev"
 PUBLIC_URL = "http://localhost:8088"
 SERVICES = {
@@ -203,8 +204,14 @@ def check_dependencies() -> None:
                  PLATFORM / "node_modules/vite/bin/vite.js"):
         if not path.is_file():
             raise LocalError(f"Missing dependency: {path.relative_to(ROOT)}. Follow first-time installation instructions.")
-    if not shutil.which("node"):
+    node = shutil.which("node")
+    if not node:
         raise LocalError("Node.js is not available on PATH.")
+    version = subprocess.check_output([node, "--version"], text=True).strip()
+    if int(version.removeprefix("v").split(".", 1)[0]) < 22:
+        raise LocalError("Pi Runtime requires Node.js 22 or newer.")
+    if not (PI_RUNTIME / "node_modules/typescript/bin/tsc").is_file():
+        raise LocalError("Missing Pi Runtime dependencies. Run npm ci in student_agent/pi_runtime.")
 
 
 def fingerprint(directory: Path, names: tuple[str, ...], directories: tuple[str, ...] = ("src",)) -> str:
@@ -217,6 +224,24 @@ def fingerprint(directory: Path, names: tuple[str, ...], directories: tuple[str,
         combined.update(b"\0")
         combined.update(hashlib.sha256(path.read_bytes()).digest())
     return combined.hexdigest()
+
+
+def prepare_pi_runtime(skip_build: bool, *, check_only: bool = False) -> None:
+    artifact = PI_RUNTIME / "dist/server.js"
+    if check_only:
+        if not artifact.is_file():
+            raise LocalError("Pi Runtime build is missing. Run npm run build in student_agent/pi_runtime.")
+        return
+    expected = fingerprint(PI_RUNTIME, ("package.json", "package-lock.json", "tsconfig.json"))
+    stamp = RUNTIME / "pi-runtime.fingerprint"
+    if artifact.is_file() and stamp.is_file() and stamp.read_text().strip() == expected:
+        return
+    if skip_build:
+        raise LocalError("Pi Runtime build freshness is unverified; run without --skip-build.")
+    run([shutil.which("node"), str(PI_RUNTIME / "node_modules/typescript/bin/tsc"), "-p", "tsconfig.json"], PI_RUNTIME)
+    if not artifact.is_file():
+        raise LocalError("Pi Runtime build produced no dist/server.js.")
+    stamp.write_text(expected, encoding="utf-8")
 
 
 def prepare_frontends(skip_build: bool) -> None:
@@ -355,9 +380,11 @@ def main() -> int:
     check_infrastructure(config)
     warn_if_local_tts_unavailable()
     if args.check:
+        prepare_pi_runtime(args.skip_build, check_only=True)
         print("[OK] local configuration and dependencies; no services started or files changed.")
         return 0
     RUNTIME.mkdir(parents=True, exist_ok=True)
+    prepare_pi_runtime(args.skip_build)
     prepare_frontends(args.skip_build)
     start_services()
     print(f"Ready: {PUBLIC_URL}\nLogs: {RUNTIME}")

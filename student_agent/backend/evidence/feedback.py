@@ -4,8 +4,6 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 from backend.teaching.progression import normalize
-from backend.teaching.dynamic_state import read_state as _state
-from backend.teaching.dynamic_state import POLICY
 from backend.contracts import DYNAMIC_FLOW as FLOW
 from backend.teaching import typed_state
 
@@ -108,7 +106,8 @@ def lesson_feedback(session: dict) -> dict:
 def dynamic_feedback(session):
     """Deterministic facts; model explanations remain qualified and cited, never scores."""
     records = session.get("learningRecords") or {}
-    state = _state(session)
+    stage = (session.get("teachingState") or {}).get("stage", "opening")
+    policy_version = (session.get("teachingPolicy") or {}).get("version", "dynamic-pilot-v1")
     observations = records.get("observations", [])
     entries = []
     for topic in (session.get("lessonContent") or {}).get("topics", []):
@@ -121,7 +120,7 @@ def dynamic_feedback(session):
             "reinforceRounds": 0, "postclassRounds": 0, "discussionNeedsReview": False,
             "discussionIncomplete": False, "masteredIn": None})
     return {"schemaVersion": 4, "flowVersion": FLOW, "sessionId": session["id"],
-        "lessonId": session.get("lessonId"), "policyVersion": POLICY["version"],
+        "lessonId": session.get("lessonId"), "policyVersion": policy_version,
         "points": entries, "counts": {"mastered": 0, "needs_review": 0,
             "incomplete": sum(bool(p["observationIds"]) for p in entries),
             "not_assessed": sum(not p["observationIds"] for p in entries), "postclass_completed": 0,
@@ -134,6 +133,6 @@ def dynamic_feedback(session):
                        for o in observations if o.get("uncertainties")],
         "uncovered": [p["id"] for p in entries if not p["observationIds"]],
         "contentLimitations": (session.get("lessonContent") or {}).get("coverageGaps", []),
-        "endedEarly": state["stage"] != "summary", "endedAtStage": state["stage"],
+        "endedEarly": stage != "summary", "endedAtStage": stage,
         "summary": f"本次保留 {len(observations)} 条学生表达和 {len(records.get('assistance', []))} 条回复记录；"
                    "观察只支持本次任务范围，未据此判断整课或长期掌握。"}

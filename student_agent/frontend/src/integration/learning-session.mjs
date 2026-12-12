@@ -182,7 +182,8 @@ export function createLearningSession({ request = requestSession, storage = () =
     if (!sid) throw new Error("请先进入课时");
     const dynamic = session.flowVersion === "dynamic_dialogue_v1";
     const technical = ["begin", "retry_preparation", "replay"];
-    if (dynamic && !technical.includes(type) && !session.allowedCommands?.includes(type)) {
+    const resettingOldLesson = type === "reset_lesson" && (session.requiresLessonReset || session.historicalReadOnly);
+    if (dynamic && !resettingOldLesson && !technical.includes(type) && !session.allowedCommands?.includes(type)) {
       throw new Error("当前学习状态不允许此操作，请刷新后重试");
     }
     let target;
@@ -192,14 +193,14 @@ export function createLearningSession({ request = requestSession, storage = () =
         && screen === "postclass") target = "postclass";
     const exitScope = { lessonId: session.lessonId, generation: session.contentGeneration || 0 };
     return operate(async t => {
-      if (["start_discussion", "continue_after_class"].includes(type)
-        || ["submit_answer", "postclass_answer"].includes(type)) {
+      if (["start_discussion", "continue_after_class", "next_point", "previous_point",
+        "submit_answer", "postclass_answer"].includes(type)) {
         openingDiscussion = type === "start_discussion";
         const payload = type === "continue_after_class" ? {} : type === "start_discussion" ? {} :
-          ["next_point", "previous_point"].includes(type) ? { taskId: action.taskId ?? session.currentTaskId ?? session.currentTaskPublic?.taskId } :
+          ["next_point", "previous_point"].includes(type) ? { taskId: action.taskId ?? session.currentTaskId ?? session.currentTaskPublic?.taskId ?? null } :
           (action.cardId ? { text: "提交题卡作答", cardId: action.cardId, answers: action.answers, taskId: action.taskId ?? session.currentTaskId ?? session.currentTaskPublic?.taskId } : { text: action.text,
           ...((action.taskId ?? session.currentTaskId ?? session.currentTaskPublic?.taskId) ? { taskId: action.taskId ?? session.currentTaskId ?? session.currentTaskPublic?.taskId } : {}) });
-        try { return await client.dispatch(sid, type, payload, {
+        return client.dispatch(sid, type, payload, {
           signal: t.signal,
           onStreamEvent({ event, data }) {
             if (!valid(t)) return;
@@ -219,10 +220,7 @@ export function createLearningSession({ request = requestSession, storage = () =
             } else return;
             emit();
           },
-        }); } catch (failure) {
-          if (type === "continue_after_class") return api(t, `/session/${sid}/${routes[type]}`, "POST", undefined);
-          throw failure;
-        }
+        });
       }
       if (type === "replay") {
         let playable = current.lesson;
@@ -245,9 +243,7 @@ export function createLearningSession({ request = requestSession, storage = () =
         return result;
       }
       let result;
-      if (["next_point", "previous_point"].includes(type)) result = await client.dispatch(
-        sid, type, { taskId: session.currentTaskPublic?.taskId ?? null }, { signal: t.signal });
-      else if (type === "exit_after_class") {
+      if (type === "exit_after_class") {
         try { result = await api(t, `/session/${sid}/end`, "POST"); }
         catch (failure) {
           const latest = failure.sessionView;
@@ -259,8 +255,6 @@ export function createLearningSession({ request = requestSession, storage = () =
           result = await api(t, `/session/${sid}/end`, "POST");
         }
       }
-      else if (["submit_answer", "postclass_answer"].includes(type) && action.cardId) result = await client.dispatch(
-        sid, type, { text: "提交题卡作答", cardId: action.cardId, answers: action.answers }, { signal: t.signal });
       else if (["request_help", "ask_question", "pause", "resume_activity"].includes(type)) result = await client.dispatch(
         sid, type, ["request_help", "ask_question"].includes(type) ? { text: action.text } : {}, { signal: t.signal });
       else if (routes[type]) result = await api(t, `/session/${sid}/${routes[type]}`, "POST",

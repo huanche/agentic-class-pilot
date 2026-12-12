@@ -1,4 +1,4 @@
-"""Student classroom API with lesson-scoped LangGraph discussion."""
+"""Student classroom API with lesson-scoped streaming discussion."""
 from __future__ import annotations
 
 import os
@@ -22,8 +22,6 @@ from backend.infrastructure.persistence import RecordConflict
 from backend.internal_platform import router as internal_platform_router
 from backend.infrastructure.platform_identity import authenticate, current_identity, check_scope, session_scope, local_demo
 from backend.infrastructure import pi_runtime_client, commands
-from backend.content.knowledge import CURRICULUM_VERSION
-from backend.teaching import service as teaching
 import asyncio
 
 _active_stream_tasks: set[asyncio.Task] = set()
@@ -143,8 +141,7 @@ class CommandIdentity(StartRequest):
 class CommandRequest(CommandIdentity):
     type: Literal[
         "start_discussion", "submit_answer", "postclass_answer", "continue_after_class",
-        "next_point", "previous_point", "finish", "request_help", "ask_question",
-        "pause", "resume_activity",
+        "next_point", "previous_point", "finish",
     ]
     payload: dict = Field(default_factory=dict)
 
@@ -239,14 +236,14 @@ def execute_command(sid: str, body: CommandRequest | LegacyResetCommand):
 
 @app.post("/api/session/{sid}/commands/stream")
 async def stream_command(sid: str, body: CommandRequest, request: Request):
-    if body.type in {"finish", "request_help", "ask_question", "pause", "resume_activity"}:
+    if body.type not in command_runtime.STREAM_COMMANDS:
         raise SessionError(422, "invalid streaming command", code="INVALID_PAYLOAD")
     try:
         context = command_runtime.authorize(sid, body.launch_token)
         pi_runtime_client.runtime_client.ensure()
         # This performs validation before headers are committed and reserves the lease.
         claimed = commands.accept_and_claim(sid, body.model_dump(exclude={"launch_token", "course_id"}), context,
-                                             command_runtime.validate)
+                                             command_runtime.validate_stream)
     except RecordConflict as error:
         raise command_runtime.conflict(error) from error
     except SessionError:
@@ -256,18 +253,6 @@ async def stream_command(sid: str, body: CommandRequest, request: Request):
     command_id = body.commandId
     version = claimed["version"]
     debug = os.getenv("ENVIRONMENT", "development") != "production" and os.getenv("STUDENT_AGENT_DEBUG_TRACE", "").lower() in {"1", "true"}
-    payload = dict(body.payload)
-    base = claimed["base"]
-    prepared = {}
-    if (base.get("phase") != "done" and not base.get("contentRef")
-            and body.type in {"start_discussion", "submit_answer"}
-            and (base.get("dialogue") or {}).get("curriculum_version") != CURRICULUM_VERSION):
-        knowledge = published_knowledge.read(str(base["context"]["courseId"]), str(base["lessonId"]), base["videoRevision"])
-        if not knowledge or knowledge["status"] != "ready":
-            raise SessionError(409, "本课知识点正在整理，请稍后重试", code="CONTENT_NOT_READY")
-        prepared = {"dialogue": teaching.new_dialogue(knowledge["points"], continuous=True), "preparation": "ready", "preparationCoverage": knowledge["coverage"]}
-    runtime_payload = {"commandId": command_id, "sessionId": sid, "kind": body.type,
-                       "phase": base.get("phase"), "postclassStage": base.get("postclassStage"), "dialogue": prepared.get("dialogue", base.get("dialogue")), "messages": base.get("messages", []), "studentMessageId": claimed.get("studentMessageId"), "payload": payload, "debugTrace": debug}
     headers = {"X-Session-Id": sid, "X-Command-Id": command_id, "X-Request-Id": request.headers.get("X-Request-Id") or str(__import__("uuid").uuid4())}
 
     queue: asyncio.Queue[str | None] = asyncio.Queue()
@@ -280,15 +265,8 @@ async def stream_command(sid: str, body: CommandRequest, request: Request):
                 await asyncio.to_thread(commands.renew, sid, command_id, token)
         heartbeat_task = asyncio.create_task(heartbeat())
         try:
-            current_event = None
-            async for line in pi_runtime_client.runtime_client.stream(runtime_payload, headers):
-                if line.startswith("event:"):
-                    current_event = line[6:].strip(); continue
-                if not line.startswith("data:"):
-                    if line == "": current_event = None
-                    continue
-                data = json.loads(line[5:].strip())
-                event = current_event or data.pop("event", None) or data.pop("type", None)
+            runtime_payload, prepared = command_runtime.prepare_turn(sid, command_id, claimed, debug=debug)
+            async for event, data in pi_runtime_client.runtime_client.events(runtime_payload, headers):
                 if event == "turn_aborted": event = "aborted"
                 if event == "turn_result":
                     try:
@@ -297,20 +275,25 @@ async def stream_command(sid: str, body: CommandRequest, request: Request):
                         res = command_runtime.result(sid, command_id, body.launch_token)
                         if res.get("status") == "cancelled":
                             await queue.put("event: aborted\ndata: " + json.dumps({"commandId": command_id, "status": "cancelled", "sessionView": res["sessionView"]}, ensure_ascii=False) + "\n\n")
-                            continue
+                            return
                         raise
                     view = command_runtime.result(sid, command_id, body.launch_token)["sessionView"]
                     await queue.put("event: completed\ndata: " + json.dumps({"commandId": command_id, "appliedStateVersion": result.get("stateVersion"), "sessionView": view}, ensure_ascii=False) + "\n\n")
+                    return
                 elif event == "turn_error":
                     failure = {"code": data.get("code", "MODEL_UNAVAILABLE"), "detail": data.get("detail", "runtime error"), "retryable": data.get("retryable", True)}
                     await asyncio.to_thread(commands.fail, sid, command_id, token, failure)
                     await queue.put("event: error\ndata: " + json.dumps({"commandId": command_id, **failure, "stateVersion": version, "sessionView": command_runtime.result(sid, command_id, body.launch_token)["sessionView"]}, ensure_ascii=False) + "\n\n")
+                    return
                 elif event in {"text_delta", "tool_card", "debug_trace", "aborted"} and (event != "debug_trace" or debug):
                     data["commandId"] = command_id
                     if event == "aborted":
                         res = command_runtime.result(sid, command_id, body.launch_token)
                         data = {"commandId": command_id, "status": res["status"], "sessionView": res["sessionView"]}
                     await queue.put(f"event: {event}\ndata: " + json.dumps(data, ensure_ascii=False) + "\n\n")
+                    if event == "aborted":
+                        return
+            raise SessionError(503, "教学运行时未返回结果", code="MODEL_UNAVAILABLE")
         except Exception as error:
             failure = {"code": getattr(error, "code", "MODEL_UNAVAILABLE"), "detail": str(error), "retryable": True}
             try: commands.fail(sid, command_id, token, failure)
@@ -326,7 +309,7 @@ async def stream_command(sid: str, body: CommandRequest, request: Request):
             item = await queue.get()
             if item is None: break
             yield item
-    return StreamingResponse(events(), media_type="text/event-stream", headers={"Cache-Control": "no-store, no-cache, no-transform", "X-Accel-Buffering": "no", "X-Pi-Runtime-Token": pi_runtime_client.runtime_client.token, "X-Session-Id": sid, "X-Command-Id": command_id, "X-Request-Id": headers["X-Request-Id"]})
+    return StreamingResponse(events(), media_type="text/event-stream", headers={"Cache-Control": "no-store, no-cache, no-transform", "X-Accel-Buffering": "no", "X-Session-Id": sid, "X-Command-Id": command_id, "X-Request-Id": headers["X-Request-Id"]})
 
 
 def command_response(result):
