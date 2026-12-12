@@ -1,4 +1,4 @@
-"""Record behavior without I/O: identity, provenance, temporal help and model input."""
+"""Record behavior without I/O: identity, provenance and temporal help."""
 from copy import deepcopy
 import json
 
@@ -6,8 +6,7 @@ import pytest
 
 from backend.evidence import records as records
 from backend.content import lesson_content
-from backend.infrastructure import model
-from backend.teaching import prompts
+from backend.teaching import postclass_state, progression
 from backend.teaching import service as teaching
 
 
@@ -28,26 +27,26 @@ def start(video):
         "role": "assistant", "text": teaching.opening_text(video["dialogue"]), "phase": "recall"}]), command_id="start")
 
 
-def turn(session, outcome, monkeypatch, *, command_id="answer", text="学生表达"):
-    def complete(system, user):
-        data = json.loads(user)
-        assert all(set(message) <= {"role", "text", "phase"} for message in
-                   data.get("recentMessages", [])), "trace metadata leaked into model input"
-        if system == prompts.EVALUATION_PROMPT:
-            return json.dumps({"intent": "answer", "assessments": [{"id": "p", "result": outcome,
-                                                                       "evidence": "模型对该回答的解释"}]})
-        return "围绕当前任务给出回复"
-    monkeypatch.setattr(model, "complete", complete)
-    raw = teaching.classroom_turn(session, text)
-    return records.transition(session, dict(session, **raw), command_id=command_id)
+def turn(session, outcome, *, command_id="answer", text="学生表达"):
+    dialogue = dict(session["dialogue"], student_text=text,
+                    evaluation={"intent": "answer", "assessments": [
+                        {"id": "p", "result": outcome, "evidence": "模型对该回答的解释"},
+                    ]})
+    dialogue = progression.advance(dialogue)
+    dialogue["strategy"] = "hint" if outcome == "partial" else "ask"
+    messages = session["messages"] + [
+        {"role": "student", "text": text, "phase": session["dialogue"]["stage"]},
+        {"role": "assistant", "text": "围绕当前任务给出回复", "phase": dialogue["stage"]},
+    ]
+    return records.transition(session, dict(session, dialogue=dialogue, messages=messages), command_id=command_id)
 
 
-def test_question_is_bound_before_answer_and_ids_survive_retry(video, monkeypatch):
+def test_question_is_bound_before_answer_and_ids_survive_retry(video):
     begun = start(video)
     task = begun["learningRecords"]["tasks"][0]
     assert task["questionMessageId"] == begun["messages"][0]["messageId"]
     assert task["question"] == begun["messages"][0]["text"]
-    answered = turn(begun, "partial", monkeypatch)
+    answered = turn(begun, "partial")
     assert answered["currentTaskId"] == begun["currentTaskId"]
     assert answered["learningRecords"]["tasks"][0]["question"] == task["question"]
     assert records.transition(begun, answered, command_id="answer") == answered
@@ -70,8 +69,8 @@ def test_saved_card_observation_without_chat_message_survives_later_turn(video):
     assert finished["learningRecords"]["observations"][-1] == card_observation
 
 
-def test_help_after_an_answer_only_affects_later_evidence(video, monkeypatch):
-    first = turn(start(video), "partial", monkeypatch, command_id="one")
+def test_help_after_an_answer_only_affects_later_evidence(video):
+    first = turn(start(video), "partial", command_id="one")
     observation = first["learningRecords"]["observations"][0]
     assert observation["studentExcerpt"] == "学生表达"
     assert observation["assistanceRefs"] == []
@@ -80,7 +79,7 @@ def test_help_after_an_answer_only_affects_later_evidence(video, monkeypatch):
     help_item = first["learningRecords"]["assistance"][-1]
     assert help_item["kind"] == "hint" and help_item["guidedPolicy"] is True
     assert help_item["substantive"] is None  # The directive is known; semantic effectiveness is not proven.
-    second = turn(first, "mastered", monkeypatch, command_id="two", text="提示后的回答")
+    second = turn(first, "mastered", command_id="two", text="提示后的回答")
     later = second["learningRecords"]["observations"][-1]
     assert later["assistanceRefs"] == [help_item["assistanceId"]]
     assert later["independence"] == "assisted"
@@ -88,9 +87,9 @@ def test_help_after_an_answer_only_affects_later_evidence(video, monkeypatch):
     assert second["dialogue"]["stage"] == "discuss"
 
 
-def test_student_and_next_tutor_message_can_belong_to_different_tasks(video, monkeypatch):
+def test_student_and_next_tutor_message_can_belong_to_different_tasks(video):
     begun = start(video)
-    answered = turn(begun, "mastered", monkeypatch)
+    answered = turn(begun, "mastered")
     student, tutor = answered["messages"][-2:]
     assert student["taskId"] == begun["currentTaskId"]
     assert tutor["taskId"] == answered["currentTaskId"] != student["taskId"]
@@ -99,9 +98,9 @@ def test_student_and_next_tutor_message_can_belong_to_different_tasks(video, mon
 
 
 @pytest.mark.parametrize("damage", ["student_quote", "teacher_as_student", "future_help", "independent", "question", "source"])
-def test_invalid_or_retroactive_evidence_is_rejected(video, monkeypatch, damage):
+def test_invalid_or_retroactive_evidence_is_rejected(video, damage):
     before = start(video)
-    result = turn(before, "partial", monkeypatch)
+    result = turn(before, "partial")
     invalid = deepcopy(result)
     observation = invalid["learningRecords"]["observations"][0]
     if damage == "student_quote":
@@ -160,11 +159,16 @@ def test_content_fingerprints_sources_and_scope_are_checked(video):
         lesson_content.bind(changed)
 
 
-def test_postclass_discussion_links_to_the_original_classroom_task(video, monkeypatch):
-    discussed = turn(start(video), "mastered", monkeypatch)
+def test_postclass_discussion_links_to_the_original_classroom_task(video):
+    discussed = turn(start(video), "mastered")
     original_task = discussed["currentTaskId"]
     ended = records.transition(discussed, dict(discussed, **teaching.finish(discussed)), command_id="finish")
-    continued = records.transition(ended, dict(ended, **teaching.start_postclass(ended)), command_id="continue")
+    points = postclass_state.prepare_points(ended["dialogue"], ended["messages"])
+    opening = {"role": "assistant", "phase": "postclass-remediation",
+               "text": postclass_state.opening_task(points[0])}
+    continued = records.transition(ended, dict(ended, postclassStage="remediation",
+                                              dialogue=dict(ended["dialogue"], points=points),
+                                              messages=ended["messages"] + [opening]), command_id="continue")
     task = next(t for t in continued["learningRecords"]["tasks"] if t["taskId"] == continued["currentTaskId"])
     assert task["type"] == "postclass_discussion"
     assert task["resumesTaskId"] == original_task

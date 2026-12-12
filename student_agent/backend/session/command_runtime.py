@@ -1,12 +1,13 @@
 """Durable execution of existing teaching actions, outside database transactions."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import secrets
 from threading import Event, Lock, Thread
 
 from backend.infrastructure import commands
-from backend.infrastructure import persistence
+from backend.infrastructure import persistence, pi_runtime_client
 from backend.infrastructure import published_knowledge
 from backend.content.knowledge import CURRICULUM_VERSION
 from backend.infrastructure.persistence import RecordConflict
@@ -46,8 +47,6 @@ def authorize(sid, launch_token):
 
 
 def validate(base, kind, payload):
-    if teaching.is_dynamic(base):
-        return teaching.validate_dynamic_command(base, kind, payload)
     phase = base.get("phase")
     if kind == "start_discussion":
         valid = phase == "discussion" or (phase == "video" and base.get("dialogue")
@@ -102,38 +101,48 @@ def validate(base, kind, payload):
         raise SessionError(422, "操作不接受额外参数", code="INVALID_PAYLOAD")
 
 
-def _changes(base, kind, payload):
-    if kind in {"next_point", "previous_point"}:
-        return teaching.navigate_point_turn(base, "next" if kind == "next_point" else "previous")
-    if kind in {"submit_answer", "postclass_answer"} and "cardId" in payload and teaching.is_typed(base):
-        return teaching.card_turn(base, payload["cardId"], payload["answers"])
-    if teaching.is_dynamic(base):
-        extra = teaching.dynamic_command(base, kind, payload)
-        if extra is not None:
-            return extra
+def validate_stream(base, kind, payload):
+    teaching.require_compatible_snapshot(base)
+    if not teaching.is_continuous(base):
+        raise SessionError(409, "此历史会话已结束，可查看反馈和回看", code="INVALID_ACTION")
+    validate(base, kind, payload)
+
+
+STREAM_COMMANDS = {"start_discussion", "submit_answer", "postclass_answer", "continue_after_class",
+                   "next_point", "previous_point"}
+
+
+def prepare_turn(sid, command_id, claimed, *, debug=False):
+    base = claimed["base"]
     prepared = {}
     if (base["phase"] != "done" and not base.get("contentRef")
-            and kind in {"start_discussion", "submit_answer"}
+            and claimed["type"] in {"start_discussion", "submit_answer"}
             and (base.get("dialogue") or {}).get("curriculum_version") != CURRICULUM_VERSION):
-        context = base["context"]
-        result = published_knowledge.read(str(context["courseId"]), str(base["lessonId"]), base["videoRevision"])
+        result = published_knowledge.read(str(base["context"]["courseId"]), str(base["lessonId"]), base["videoRevision"])
         if not result or result["status"] != "ready":
             raise SessionError(409, "本课知识点正在整理，请稍后重试", code="CONTENT_NOT_READY")
         prepared = {"dialogue": teaching.new_dialogue(result["points"], continuous=True), "preparation": "ready",
                     "preparationCoverage": result["coverage"]}
-        base = dict(base, **prepared)
-    if kind == "start_discussion":
-        changed = teaching.start_discussion(base)
-    elif kind in {"submit_answer", "postclass_answer"}:
-        turn = teaching.postclass_turn if base["phase"] == "done" else teaching.classroom_turn
-        changed = turn(base, payload["text"])
-    elif kind == "finish":
-        changed = teaching.finish(base)
-    elif kind == "continue_after_class":
-        changed = teaching.start_postclass(base)
-    else:
-        raise SessionError(409, "无效的教学命令", code="INVALID_ACTION")
-    return dict(prepared, **changed)
+    payload = {"commandId": command_id, "sessionId": sid, "kind": claimed["type"],
+               "phase": base["phase"], "postclassStage": base.get("postclassStage"),
+               "dialogue": prepared.get("dialogue", base.get("dialogue")), "messages": base["messages"],
+               "studentMessageId": claimed.get("studentMessageId"), "payload": claimed["payload"], "debugTrace": debug}
+    return payload, prepared
+
+
+async def _recover_turn(sid, command_id, claimed):
+    validate_stream(claimed["base"], claimed["type"], claimed["payload"])
+    payload, prepared = prepare_turn(sid, command_id, claimed)
+    headers = {"X-Session-Id": sid, "X-Command-Id": command_id}
+    async for event, data in pi_runtime_client.runtime_client.events(payload, headers):
+        if event == "turn_result":
+            return dict(prepared, **data["changes"])
+        if event == "turn_error":
+            raise SessionError(503, data.get("detail", "教学运行时暂不可用"),
+                               code=data.get("code", "MODEL_UNAVAILABLE"))
+        if event == "turn_aborted":
+            raise SessionError(409, "该提交已取消", code="COMMAND_CANCELLED")
+    raise SessionError(503, "教学运行时未返回结果", code="MODEL_UNAVAILABLE")
 
 
 def _complete_reset(sid, command_id, claimed):
@@ -144,8 +153,10 @@ def _complete_reset(sid, command_id, claimed):
 
 
 def _complete_learning(sid, command_id, claimed):
-    base = dict(claimed["base"], _studentMessageId=claimed["studentMessageId"])
-    changed = _changes(base, claimed["type"], claimed["payload"])
+    if claimed["type"] in STREAM_COMMANDS:
+        changed = asyncio.run(_recover_turn(sid, command_id, claimed))
+    else:
+        changed = teaching.finish(claimed["base"])
     commands.complete(sid, command_id, claimed["token"], changed)
 
 
@@ -212,7 +223,7 @@ def result(sid, command_id, launch_token=""):
 
 
 def _validate_reset(base, _kind, _payload):
-    if base.get("phase") != "done":
+    if base.get("phase") != "done" and not teaching.requires_lesson_reset(base):
         raise SessionError(409, "请先结束本节课", code="INVALID_ACTION")
 
 
@@ -222,6 +233,8 @@ def execute_reset(sid, identity, launch_token):
 
 
 def execute(sid, command, launch_token):
+    if command["type"] in STREAM_COMMANDS:
+        raise SessionError(409, "请通过流式学习命令继续对话", code="INVALID_ACTION")
     return _execute(sid, command, launch_token, validate)
 
 

@@ -4,7 +4,6 @@ from copy import deepcopy
 from pathlib import Path
 import sys
 from threading import Lock
-from types import SimpleNamespace
 
 import pytest
 from fastapi import BackgroundTasks
@@ -180,26 +179,48 @@ def test_postclass_messages_and_feedback_survive_relogin(history):
     assert without_trace(response.json()["feedback"]) == without_trace(saved["feedback"])
 
 
-def test_successful_message_can_be_restored_after_server_memory_is_cleared(history, monkeypatch):
+def test_streamed_message_can_be_restored_after_server_memory_is_cleared(history, monkeypatch):
+    from backend.session import command_runtime
+
     client, saved, _ = history
-    saved["dialogue"]["curriculum_version"] = learning_session.CURRICULUM_VERSION
-    learning_session.sessions["saved"] = {
-        **deepcopy({key: value for key, value in saved.items() if key != "lock"}), "lock": Lock()}
-    writes = []
-    def persist(draft, old_count):
-        writes.append((old_count, deepcopy(draft["messages"])))
-        saved.update(deepcopy(draft))
-    monkeypatch.setattr(learning_session.persistence, "save", persist)
-    monkeypatch.setattr(teaching, "dialogue_graph", SimpleNamespace(
-        invoke=lambda dialogue: dict(dialogue, reply="已保存的本轮 AI 回复")))
-    response = client.post("/api/session/saved/message", json={"text": "本轮学生发言"})
+    saved["dialogue"] = teaching.new_dialogue([{"id": "point", "title": "概念", "type": "memory",
+        "details": {"statement": "定义", "requiredElements": ["定义"]}}], continuous=True)
+    monkeypatch.setattr(command_runtime, "authorize", lambda *_: {})
+    runtime = main.pi_runtime_client.runtime_client
+    monkeypatch.setattr(runtime, "ensure", lambda: None)
+
+    def claim(_sid, command, _context, validate):
+        validate(saved, command["type"], command["payload"])
+        return {**command, "base": saved, "version": 1, "token": "lease"}
+
+    async def complete_turn(payload, _headers):
+        assert payload["messages"] == saved["messages"]
+        yield "turn_result", {"changes": {"messages": [
+            *saved["messages"],
+            {"role": "student", "text": payload["payload"]["text"], "phase": "recall"},
+            {"role": "assistant", "text": "已保存的本轮 AI 回复", "phase": "recall"},
+        ]}}
+
+    def persist(_sid, _command, _token, changes):
+        saved.update(deepcopy(changes))
+        return {"stateVersion": 2}
+
+    monkeypatch.setattr(main.commands, "accept_and_claim", claim)
+    monkeypatch.setattr(main.commands, "complete", persist)
+    monkeypatch.setattr(runtime, "events", complete_turn)
+    monkeypatch.setattr(command_runtime, "result", lambda *_: {"sessionView": learning_session.state(saved)})
+    response = client.post("/api/session/saved/commands/stream", json={
+        "commandId": "history", "expectedStateVersion": 0, "contentGeneration": 0,
+        "type": "submit_answer", "payload": {"text": "本轮学生发言"},
+    })
     assert response.status_code == 200
-    assert writes[0][0] == 2
-    assert [message["text"] for message in writes[0][1][-2:]] == ["本轮学生发言", "已保存的本轮 AI 回复"]
+    assert "event: completed" in response.text, response.text
     learning_session.sessions.clear()
     restored = resume(client)
     assert restored.status_code == 200
-    assert without_trace(restored.json()["messages"]) == without_trace(response.json()["messages"])
+    assert [message["text"] for message in restored.json()["messages"]][-2:] == [
+        "本轮学生发言", "已保存的本轮 AI 回复",
+    ]
 
 
 def test_missing_snapshot_after_history_lookup_is_an_error_not_a_new_session(history, monkeypatch):

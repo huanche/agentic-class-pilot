@@ -273,5 +273,7 @@ def accept_and_claim(sid, command, context, validate):
         claimed = claim(sid, command["commandId"], _connection=connection)
         if not claimed:
             raise RecordConflict("COMMAND_BUSY", "command could not be claimed")
+        # Previously accepted commands can bypass accept's validation, including after an upgrade.
+        validate(claimed["base"], command["type"], command["payload"])
         return claimed
 

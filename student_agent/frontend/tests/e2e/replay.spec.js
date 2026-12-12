@@ -9,11 +9,12 @@ const feedback = { summary: "保留本次学习反馈", points: [] };
 const messages = [{ role: "student", text: "保留我的课堂复述", phase: "recall" }];
 const postclassMessages = [{ role: "assistant", text: "保留我的课后对话", phase: "postclass-open" }];
 
-async function boot(page, { entry = "catalog", missingUrl = false, completed = true, failures = 0, wrongCourse = false } = {}) {
+async function boot(page, { entry = "catalog", missingUrl = false, completed = true, failures = 0, wrongCourse = false, archived = false, requiresReset = false } = {}) {
   const courses = structuredClone(summary);
   courses[0].lessons[1] = { ...courses[0].lessons[1], playerUrl: missingUrl ? null : playerUrl, classroomId: "room-2" };
   const snapshot = Buffer.from(JSON.stringify({ lessonId: "L2", phase: "done" })).toString("base64url") + ".signature";
-  const saved = { sessionId: "saved", userId: "u", stateVersion: 5, contentGeneration: 0, lessonId: "L2", phase: "done", courses, feedback, messages,
+  const saved = { sessionId: "saved", userId: "u", stateVersion: 5, contentGeneration: 0, lessonId: "L2", phase: requiresReset ? "discussion" : "done", courses, feedback, messages,
+    requiresLessonReset: requiresReset, historicalReadOnly: archived,
     postclassMessages, postclassStage: "open", preparation: "ready", browserCourseKey: "u:c" };
   const catalog = { sessionId: "catalog", userId: "u", stateVersion: 0, lessonId: null, phase: "idle", courses: summary,
     messages: [], browserCourseKey: "u:c" };
@@ -50,6 +51,11 @@ async function boot(page, { entry = "catalog", missingUrl = false, completed = t
       const command=route.request().postDataJSON();
       const view=command.type==="start_discussion" ? {...saved,phase:"discussion",agentStage:"wrapup"} : command.type==="continue_after_class" ? {...saved,postclassStage:"open"} : saved;
       body={commandId:command.commandId,status:"completed",sessionView:{...view,stateVersion:7}};
+    }
+    else if (path.endsWith("/reset")) {
+      const command = route.request().postDataJSON();
+      expect(command.expectedStateVersion).toBe(saved.stateVersion);
+      body = { commandId: command.commandId, status: "completed", sessionView: catalog };
     }
     else if (path.endsWith("/discussion")) body = { ...saved, phase: "discussion", agentStage: "wrapup" };
     else if (path.endsWith("/end")) body = saved;
@@ -204,4 +210,24 @@ test("player error returns to feedback with a retry action", async ({ page }) =>
   await expect(page.getByText(feedback.summary)).toBeVisible();
   await page.getByRole("button", { name: "重试回看" }).click();
   await expectReplay(page);
+});
+
+
+test("archived legacy lesson keeps feedback and replay", async ({ page }) => {
+  await boot(page, { archived: true });
+  await enterCompleted(page);
+  await expect(page.getByRole("button", { name: "与 AI 自由提问" })).toHaveCount(0);
+  await page.getByRole("button", { name: "回看视频" }).click();
+  await expectReplay(page);
+});
+
+test("unfinished legacy lesson offers an explicit reset before starting over", async ({ page }) => {
+  const requests = await boot(page, { requiresReset: true });
+  await page.getByRole("button", { name: /分组交换与帧中继基础/ }).click();
+  await expect(page.getByRole("main").getByRole("alert")).toHaveText("课堂已升级，请重置本课重新开始。");
+  await page.getByRole("button", { name: "重置本课学习进度" }).click();
+  await expect(page.getByRole("group", { name: "确认重置本课学习进度" })).toBeVisible();
+  await page.getByRole("button", { name: "确认重置本课" }).click();
+  await expect(page.getByRole("button", { name: /分组交换与帧中继基础/ })).toBeVisible();
+  expect(requests).toContain("/api/session/saved/reset");
 });

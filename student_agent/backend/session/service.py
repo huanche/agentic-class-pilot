@@ -173,7 +173,6 @@ def refresh_lesson(session: dict, current: dict | None = None) -> bool:
                    "preparationMaterials": lesson_points(current, lesson_id),
                    "videoRevision": revision, "videoUpdated": True,
                    "contentGeneration": session.get("contentGeneration", 0) + 1}
-    replacement.update({key: session[key] for key in ("flowVersion", "teachingPolicy") if key in session})
     try:
         persistence.discard_lesson_session(session, replacement)
     except persistence.RecordConflict as error:
@@ -299,6 +298,8 @@ def state(session: dict) -> dict:
             "postclassStage": session.get("postclassStage"),
             "videoRevision": session.get("videoRevision"),
             "videoUpdated": session.get("videoUpdated", False),
+            "requiresLessonReset": teaching.requires_lesson_reset(session),
+            "historicalReadOnly": session["phase"] == "done" and not teaching.is_continuous(session),
             "postclassMessages": [item for item in session["messages"]
                                   if str(item.get("phase") or "").startswith("postclass-")]}
     if teaching_view.get("continuousDialogue"):
@@ -626,7 +627,6 @@ def begin(sid: str, lesson_id: str, background_tasks: BackgroundWork) -> dict:
             {"id": "demo", "title": lesson["title"], "content": lesson.get("summary") or lesson["title"],
              "source": "demo"}]
         commit(session, {"context": context, "courses": selected_courses or session["courses"],
-                         **teaching.select_flow(context, lesson_id),
                          "videoRevision": video_revision(context, lesson_id) if context else None,
                          "lessonId": lesson_id, "classroomId": lesson.get("classroomId"),
                          "phase": "video", "dialogue": None,
@@ -766,7 +766,7 @@ def reset_lesson(sid: str, launch_token: str, background_tasks: BackgroundWork) 
     with ExitStack() as locks:
         for item in sorted(related, key=lambda value: value["id"]):
             locks.enter_context(item["lock"])
-        if session["phase"] != "done":
+        if session["phase"] != "done" and not teaching.requires_lesson_reset(session):
             raise SessionError(409, "请在本课结束页面重置学习进度")
         if context:
             try:

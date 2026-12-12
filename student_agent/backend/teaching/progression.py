@@ -8,6 +8,15 @@ from backend.teaching import typed_state
 FLOW_VERSION = 3
 
 
+def initial_state(points: list[dict]) -> dict:
+    """Build a fresh dialogue snapshot without importing an executor."""
+    if points and all(p.get("type") in {"memory", "concept", "design"} and isinstance(p.get("details"), dict) for p in points):
+        return typed_state.initial([{**p, "details": p.get("details", p.get("title", ""))} for p in points])
+    return normalize({"stage": "recall", "points": [dict(p, status="unseen", attempts=0,
+            evidence="") for p in points], "messages": [], "student_text": "",
+            "evaluation": {}, "reply": "", "strategy": "ask", "discussion_turns": 0})
+
+
 def _limit(name: str, fallback: str, default: int) -> int:
     try:
         return max(1, min(20, int(os.environ.get(name, os.environ.get(fallback, str(default))))))

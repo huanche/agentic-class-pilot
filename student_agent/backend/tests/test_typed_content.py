@@ -161,22 +161,6 @@ def test_hydration_of_cached_content_does_not_open_a_database(monkeypatch, hydra
     assert state == before
 
 
-def test_optional_dynamic_consumer_accepts_typed_content_without_citations(monkeypatch):
-    from backend.teaching import dynamic_teaching as dynamic
-    from backend.evidence import records
-    from test_dynamic_teaching import scripted, apply
-    state = session(build())
-    state.update(stateVersion=1, contentGeneration=0, flowVersion=dynamic.FLOW,
-                 teachingPolicy=deepcopy(dynamic.POLICY))
-    state = records.normalize(state)
-    calls = scripted(monkeypatch)
-    opened = apply(state, teaching.start_discussion(state), "typed-opening")
-    records.validate(opened)
-    assert opened["learningRecords"]["tasks"][0]["sourceRefs"] == []
-    assert calls[0][1]["topics"][0]["details"] == points()[0]["details"]
-    assert calls[1][1]["topic"]["type"] == "memory"
-
-
 def test_json_storage_adapter_preserves_typed_fields(monkeypatch):
     # Exercise real store/find and hydration paths without a live database.
     saved = {}

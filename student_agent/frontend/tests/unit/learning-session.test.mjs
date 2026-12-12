@@ -181,8 +181,9 @@ test("preparation refresh and replay refresh preserve player identity and presen
 
 test("postclass is presentation under done and refreshing cannot move it back to classroom", async t => {
   const f = fixture(t, { state: { phase: "done", allowedCommands: ["continue_after_class"] },
-    handler: ({ path, server }) => path.endsWith("/commands") ? { commandId: "cmd-1", status: "completed",
-      sessionView: { ...server, stateVersion: 7, postclassStage: "open", allowedCommands: ["postclass_answer", "pause", "finish"] } } : undefined });
+    handler: ({ path, server, body }) => path.endsWith("/commands/stream") ? { event: "completed",
+      data: { commandId: body.commandId, sessionView: { ...server, stateVersion: 7, postclassStage: "open",
+        allowedCommands: ["postclass_answer", "pause", "finish"] } } } : undefined });
   await f.start(); await f.controller.dispatch({ type: "continue_after_class" });
   f.set({ stateVersion: 7, postclassStage: "open" }); await f.controller.refresh();
   assert.equal(f.controller.getView().phase, "done");
@@ -304,4 +305,17 @@ test("revocation during refresh returns to authenticated entry and stops polling
   assert.equal(f.controller.getView().screen, "auth");
   assert.equal(f.timers.size, 0);
   assert.equal(f.calls.filter(c => c.path === "/session/start").length, starts);
+});
+
+
+test("continuous topic navigation uses the stream and the current task identity", async t => {
+  const f = fixture(t, { state: { flowVersion: "legacy_recall_v3", continuousDialogue: true },
+    handler: ({ path, body, server }) => path.endsWith("/commands/stream") ? {
+      event: "completed", data: { commandId: body.commandId, sessionView: { ...server, stateVersion: 7 } },
+    } : undefined });
+  await f.start();
+  await f.controller.dispatch({ type: "next_point" });
+  const command = f.calls.find(call => call.path.endsWith("/commands/stream"));
+  assert.equal(command.body.type, "next_point");
+  assert.deepEqual(command.body.payload, { taskId: "task-1" });
 });
