@@ -1,0 +1,14 @@
+[
+  "Redis offline → durable pending_dispatch",
+  "API restart + duplicate request",
+  "automatic dispatch after Redis recovery",
+  "lost enqueue ack and duplicate outbox",
+  "missing Redis job reconciled",
+  "kill -9 Worker + Redis restart mid-flight",
+  "post-commit duplicate and deduplication after job removal",
+  "SSE Last-Event-ID replay",
+  "cancel fences late worker result",
+  "manual retry with fresh execution version",
+  "resource revision fence",
+  "outbox write failure rolls back entire draft"
+]

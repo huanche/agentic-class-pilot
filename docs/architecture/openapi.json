@@ -1,0 +1,318 @@
+{
+  "openapi": "3.0.0",
+  "paths": {
+    "/api/auth/register": {
+      "post": {
+        "operationId": "AuthController_signup",
+        "parameters": [],
+        "responses": { "201": { "description": "" } },
+        "tags": ["Auth"]
+      }
+    },
+    "/api/auth/login": {
+      "post": {
+        "operationId": "AuthController_signin",
+        "parameters": [],
+        "responses": { "201": { "description": "" } },
+        "tags": ["Auth"]
+      }
+    },
+    "/api/auth/logout": {
+      "post": {
+        "operationId": "AuthController_logout",
+        "parameters": [],
+        "responses": { "201": { "description": "" } },
+        "tags": ["Auth"]
+      }
+    },
+    "/api/me": {
+      "get": {
+        "operationId": "UserController_me",
+        "parameters": [],
+        "responses": { "200": { "description": "" } },
+        "tags": ["User"]
+      }
+    },
+    "/api/health": {
+      "get": {
+        "operationId": "UserController_health",
+        "parameters": [],
+        "responses": { "200": { "description": "" } },
+        "tags": ["User"]
+      }
+    },
+    "/api/organization": {
+      "get": {
+        "operationId": "OrganizationController_get",
+        "parameters": [],
+        "responses": { "200": { "description": "" } },
+        "tags": ["Organization"]
+      }
+    },
+    "/api/courses": {
+      "post": {
+        "operationId": "CourseController_create",
+        "parameters": [],
+        "responses": { "201": { "description": "" } },
+        "tags": ["Course"]
+      },
+      "get": {
+        "operationId": "CourseController_list",
+        "parameters": [],
+        "responses": { "200": { "description": "" } },
+        "tags": ["Course"]
+      }
+    },
+    "/api/courses/join": {
+      "post": {
+        "operationId": "CourseController_join",
+        "parameters": [],
+        "responses": { "201": { "description": "" } },
+        "tags": ["Course"]
+      }
+    },
+    "/api/courses/{id}/workspace": {
+      "get": {
+        "operationId": "WorkspaceController_workspace",
+        "parameters": [],
+        "responses": { "200": { "description": "" } },
+        "tags": ["Workspace"]
+      }
+    },
+    "/api/courses/{id}/materials": {
+      "post": {
+        "operationId": "MaterialController_add",
+        "parameters": [],
+        "responses": { "201": { "description": "" } },
+        "tags": ["Material"]
+      }
+    },
+    "/api/drafts/{id}": {
+      "get": {
+        "operationId": "CoursewareController_get",
+        "parameters": [],
+        "responses": { "200": { "description": "" } },
+        "tags": ["Courseware"]
+      }
+    },
+    "/api/drafts/{id}/approve": {
+      "post": {
+        "operationId": "CoursewareController_approve",
+        "parameters": [],
+        "responses": { "201": { "description": "" } },
+        "tags": ["Courseware"]
+      }
+    },
+    "/api/drafts/{id}/pages/{page}": {
+      "patch": {
+        "operationId": "CoursewareController_edit",
+        "parameters": [],
+        "responses": { "200": { "description": "" } },
+        "tags": ["Courseware"]
+      }
+    },
+    "/api/drafts/{id}/publish": {
+      "post": {
+        "operationId": "PublicationController_publish",
+        "parameters": [],
+        "responses": { "201": { "description": "" } },
+        "tags": ["Publication"]
+      }
+    },
+    "/api/courses/{id}/published-content": {
+      "get": {
+        "operationId": "PublicationController_get",
+        "parameters": [],
+        "responses": { "200": { "description": "" } },
+        "tags": ["Publication"]
+      }
+    },
+    "/api/learning/{id}": {
+      "get": {
+        "operationId": "LearningController_current",
+        "parameters": [],
+        "responses": { "200": { "description": "" } },
+        "tags": ["Learning"]
+      }
+    },
+    "/api/learning/{id}/progress": {
+      "post": {
+        "operationId": "LearningController_save",
+        "parameters": [],
+        "responses": { "201": { "description": "" } },
+        "tags": ["Learning"]
+      }
+    },
+    "/api/learning/{id}/quiz": {
+      "post": {
+        "operationId": "AssessmentController_grade",
+        "parameters": [],
+        "responses": { "201": { "description": "" } },
+        "tags": ["Assessment"]
+      }
+    },
+    "/api/agent/sessions": {
+      "post": {
+        "operationId": "ChatController_create",
+        "parameters": [],
+        "responses": { "201": { "description": "" } },
+        "tags": ["Chat"]
+      },
+      "get": {
+        "operationId": "ChatController_list",
+        "parameters": [],
+        "responses": { "200": { "description": "" } },
+        "tags": ["Chat"]
+      }
+    },
+    "/api/agent/sessions/{id}/messages": {
+      "get": {
+        "operationId": "ChatController_messages",
+        "parameters": [],
+        "responses": { "200": { "description": "" } },
+        "tags": ["Chat"]
+      },
+      "post": {
+        "operationId": "ChatController_send",
+        "parameters": [],
+        "responses": { "201": { "description": "" } },
+        "tags": ["Chat"]
+      }
+    },
+    "/api/models": {
+      "get": {
+        "operationId": "ModelController_list",
+        "parameters": [],
+        "responses": { "200": { "description": "" } },
+        "tags": ["Model"]
+      }
+    },
+    "/api/drafts/{id}/audio": {
+      "get": {
+        "operationId": "TTSController_audio",
+        "parameters": [],
+        "responses": { "200": { "description": "" } },
+        "tags": ["TTS"]
+      }
+    },
+    "/api/drafts/{id}/render": {
+      "post": {
+        "operationId": "VideoController_render",
+        "parameters": [],
+        "responses": { "201": { "description": "" } },
+        "tags": ["Video"]
+      }
+    },
+    "/api/files/{id}": {
+      "get": {
+        "operationId": "StorageController_get",
+        "parameters": [],
+        "responses": { "200": { "description": "" } },
+        "tags": ["Storage"]
+      }
+    },
+    "/api/classroom": {
+      "get": {
+        "operationId": "StorageController_native",
+        "parameters": [],
+        "responses": { "200": { "description": "" } },
+        "tags": ["Storage"]
+      }
+    },
+    "/api/tasks": {
+      "post": {
+        "operationId": "TaskController_create",
+        "parameters": [],
+        "responses": { "201": { "description": "" } },
+        "tags": ["Task"]
+      }
+    },
+    "/api/tasks/{id}": {
+      "get": {
+        "operationId": "TaskController_get",
+        "parameters": [],
+        "responses": { "200": { "description": "" } },
+        "tags": ["Task"]
+      }
+    },
+    "/api/tasks/{id}/cancel": {
+      "post": {
+        "operationId": "TaskController_cancel",
+        "parameters": [],
+        "responses": { "201": { "description": "" } },
+        "tags": ["Task"]
+      }
+    },
+    "/api/tasks/{id}/retry": {
+      "post": {
+        "operationId": "TaskController_retry",
+        "parameters": [],
+        "responses": { "201": { "description": "" } },
+        "tags": ["Task"]
+      }
+    },
+    "/api/tasks/{id}/events": {
+      "get": {
+        "operationId": "EventController_task",
+        "parameters": [],
+        "responses": { "200": { "description": "" } },
+        "tags": ["Event"]
+      }
+    },
+    "/api/agent/sessions/{id}/events": {
+      "get": {
+        "operationId": "EventController_chat",
+        "parameters": [],
+        "responses": { "200": { "description": "" } },
+        "tags": ["Event"]
+      }
+    },
+    "/api/admin/metrics": {
+      "get": {
+        "operationId": "AdminController_stats",
+        "parameters": [],
+        "responses": { "200": { "description": "" } },
+        "tags": ["Admin"]
+      }
+    },
+    "/api/admin/tasks": {
+      "get": {
+        "operationId": "AdminController_tasks",
+        "parameters": [],
+        "responses": { "200": { "description": "" } },
+        "tags": ["Admin"]
+      }
+    },
+    "/api/admin/audit": {
+      "get": {
+        "operationId": "AdminController_audit",
+        "parameters": [],
+        "responses": { "200": { "description": "" } },
+        "tags": ["Admin"]
+      }
+    },
+    "/api/admin/receipts": {
+      "get": {
+        "operationId": "ReceiptController_list",
+        "parameters": [],
+        "responses": { "200": { "description": "" } },
+        "tags": ["Receipt"]
+      }
+    },
+    "/api/admin/receipts/{receipt}/confirm-not-run": {
+      "post": {
+        "operationId": "ReceiptController_check",
+        "parameters": [],
+        "responses": { "201": { "description": "" } },
+        "tags": ["Receipt"]
+      }
+    }
+  },
+  "info": { "title": "Agentic Class Pilot", "description": "", "version": "2.0", "contact": {} },
+  "tags": [],
+  "servers": [],
+  "components": {
+    "securitySchemes": { "cookie": { "type": "apiKey", "in": "cookie", "name": "pilot_sid" } },
+    "schemas": {}
+  }
+}
