@@ -3,14 +3,15 @@
 import { useEffect, useState, type RefObject } from 'react';
 import type { Scene } from '@/lib/types/stage';
 import type { PlaybackEngine } from '@/lib/playback/engine';
+import type { LegacySpeechAction } from '@/lib/media/convert-legacy-asset-refs';
 import { measureAudioDuration } from '@/lib/audio/audio-duration';
-import { resolveAudioBlob } from '@/lib/media/resolve-audio-bytes';
-import { isConcreteMediaAddress } from '@/lib/media/resolve-media-ref';
 import { narrationKey, remainingPagePlayback } from '@/lib/playback/page-timing';
+import { audioSourceKey } from '@/lib/utils/audio-player';
 
 export function usePagePlaybackTiming(
   scene: Scene | null | undefined,
   engineRef: RefObject<PlaybackEngine | null>,
+  audio: ReadonlyMap<string, Blob> | undefined,
 ) {
   const [timing, setTiming] = useState<{
     sceneId: string;
@@ -50,23 +51,20 @@ export function usePagePlaybackTiming(
     };
     update();
     const timer = window.setInterval(update, 200);
-    // Read current media bytes, not a potentially stale mirrored duration.
-    // Two workers bound memory and network pressure for long narrated pages.
-    const keys = [
-      ...new Set(
-        (scene.actions ?? []).filter((action) => action.type === 'speech').map(narrationKey),
-      ),
-    ];
+    // Reuse the player's buffered narration. Fetching it for the clock would
+    // compete with playback and duplicate the download on every page change.
+    const clips = new Map<string, Blob>();
+    for (const action of scene.actions ?? []) {
+      if (action.type !== 'speech') continue;
+      const { audioId = '', audioUrl } = action as LegacySpeechAction;
+      const blob = audio?.get(audioSourceKey(audioId, audioUrl));
+      if (blob) clips.set(narrationKey(action), blob);
+    }
+    const entries = clips.entries();
     const worker = async () => {
-      while (keys.length && !controller.signal.aborted) {
-        const key = keys.shift()!;
+      for (const [key, blob] of entries) {
+        if (controller.signal.aborted) return;
         try {
-          const blob = isConcreteMediaAddress(key)
-            ? await fetch(key, { signal: controller.signal }).then((response) =>
-                response.ok ? response.blob() : null,
-              )
-            : await resolveAudioBlob(key);
-          if (!blob || controller.signal.aborted) continue;
           const duration = measureAudioDuration(
             await blob.arrayBuffer(),
             blob.type.replace('audio/', ''),
@@ -92,7 +90,7 @@ export function usePagePlaybackTiming(
       controller.abort();
       window.clearInterval(timer);
     };
-  }, [scene, engineRef]);
+  }, [scene, engineRef, audio]);
 
   return timing?.sceneId === scene?.id ? timing : undefined;
 }

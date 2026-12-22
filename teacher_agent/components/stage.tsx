@@ -33,12 +33,14 @@ import { preloadEditor } from '@/lib/edit/preload-editor';
 export function Stage({
   onRetryOutline,
   forceEditMode = false,
+  readOnly = false,
   videoOnly = false,
   hidePlaybackTiming = false,
 }: {
   onRetryOutline?: (outlineId: string) => Promise<void>;
   /** Embed the existing OpenMAIC Pro workspace without learner playback/chat chrome. */
   forceEditMode?: boolean;
+  readOnly?: boolean;
   /** Player-only embed (student agent): playback chrome is hidden, canvas only. */
   videoOnly?: boolean;
   hidePlaybackTiming?: boolean;
@@ -99,10 +101,10 @@ export function Stage({
   // Auto-exit edit mode when the current scene becomes uneditable
   // (pending generation, no scenes, currently generating).
   useEffect(() => {
-    if (!forceEditMode && mode === 'edit' && !isEditable) {
+    if (!forceEditMode && mode === 'edit' && (readOnly || !isEditable)) {
       setMode('playback');
     }
-  }, [forceEditMode, mode, isEditable, setMode]);
+  }, [forceEditMode, mode, readOnly, isEditable, setMode]);
 
   // Release the lock whenever we're not in edit mode (covers manual
   // exit, auto-exit, scene becomes uneditable). The hook also self-
@@ -135,7 +137,7 @@ export function Stage({
   return (
     <div data-classroom-stage className="relative flex flex-1 overflow-hidden">
       <AnimatePresence initial={false}>
-        {mode === 'edit' && currentScene ? (
+        {!readOnly && mode === 'edit' && currentScene ? (
           <motion.div
             key="edit"
             initial={{ opacity: 0 }}
@@ -163,8 +165,8 @@ export function Stage({
             <PlaybackChromeRoot
               ref={playbackRef}
               onRetryOutline={onRetryOutline}
-              canEnterProMode={isEditable && !videoOnly}
-              onEnterProMode={toggleHandler}
+              canEnterProMode={isEditable && !readOnly && !videoOnly}
+              onEnterProMode={readOnly ? undefined : toggleHandler}
               videoOnly={videoOnly}
               hidePlaybackTiming={hidePlaybackTiming}
             />

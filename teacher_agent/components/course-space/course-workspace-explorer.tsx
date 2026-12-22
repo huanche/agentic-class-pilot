@@ -208,7 +208,39 @@ export function CourseWorkspaceExplorer({
   const initializedFromArtifacts = useRef(false);
   const explorerRef = useRef<HTMLDivElement>(null);
   const classroomFrameRef = useRef<HTMLIFrameElement>(null);
-  const [openingVideo, setOpeningVideo] = useState(false);
+  const [openingClassroom, setOpeningClassroom] = useState(false);
+  const openClassroom = async (classroomId: string | undefined, classroomUrl: string) => {
+    const id = classroomId || new URL(classroomUrl, location.origin).pathname.split('/').at(-1);
+    if (!id) return;
+    const url = `/classroom-player/${encodeURIComponent(id)}?from=${encodeURIComponent(courseWorkspaceUrl(course.id))}`;
+    const frame = classroomFrameRef.current;
+    const editorReady =
+      frame?.contentDocument
+        ?.querySelector('[data-classroom-editor-ready]')
+        ?.getAttribute('data-classroom-editor-ready') === id;
+    if (!frame || !editorReady) {
+      const preview = window.open(url, '_blank');
+      if (preview) preview.opener = null;
+      else router.push(url);
+      return;
+    }
+
+    const preview = window.open('about:blank', '_blank');
+    if (preview) {
+      preview.opener = null;
+      if (preview.document.body) preview.document.body.textContent = '正在打开课堂…';
+    }
+    setOpeningClassroom(true);
+    try {
+      await flushEmbeddedClassroom(frame, id);
+    } catch {
+      setTreeMessage('课件仍在同步，已打开最近保存的版本');
+    } finally {
+      setOpeningClassroom(false);
+    }
+    if (!preview) router.push(url);
+    else if (!preview.closed) preview.location.replace(url);
+  };
   const materialInputRef = useRef<HTMLInputElement>(null);
   const [uploadingMaterials, setUploadingMaterials] = useState(false);
   const [uploadMessage, setUploadMessage] = useState('');
@@ -462,6 +494,7 @@ export function CourseWorkspaceExplorer({
         : folderView === 'AI课件'
           ? files[0]
           : undefined;
+  const selectedClassroomUrl = selectedFile?.artifact?.classroomUrl;
   useEffect(() => {
     if (folderView !== 'AI课件' || selectedFileId || scope.type !== 'lesson') return;
     const lesson = course.modules
@@ -1749,27 +1782,16 @@ export function CourseWorkspaceExplorer({
               ) : (
                 <WorkspaceItemMenu title="课件操作" actions={taskHistoryActions} />
               )}
-              {selectedFile?.artifact?.classroomUrl && (
-                <Button size="sm" variant="outline" disabled={openingVideo} onClick={() => {
-                  const artifact = selectedFile.artifact!;
-                  const id = artifact.classroomId || new URL(artifact.classroomUrl!, location.origin).pathname.split('/').pop()!;
-                  const popup = window.open('about:blank', '_blank');
-                  if (!popup) { setTreeMessage('请允许弹出窗口后重新打开课件'); return; }
-                  popup.opener = null;
-                  popup.document.body.textContent = '正在保存课件…';
-                  setOpeningVideo(true);
-                  void (async () => {
-                    try {
-                      if (!artifact.coursewareTrial) {
-                        if (!classroomFrameRef.current) throw new Error('请等待课件编辑器加载完成');
-                        await flushEmbeddedClassroom(classroomFrameRef.current, id);
-                      }
-                      popup.location.replace(`/classroom-player/${encodeURIComponent(id)}?from=${encodeURIComponent(courseWorkspaceUrl(course.id))}`);
-                    } catch (e) { popup.close(); setTreeMessage(e instanceof Error ? e.message : String(e)); }
-                    finally { setOpeningVideo(false); }
-                  })();
-                }}>
-                  {openingVideo ? '正在保存…' : '全屏打开'}
+              {selectedClassroomUrl && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={openingClassroom}
+                  onClick={() =>
+                    void openClassroom(selectedFile?.artifact?.classroomId, selectedClassroomUrl)
+                  }
+                >
+                  {openingClassroom ? '正在打开…' : '全屏打开'}
                   <ExternalLink className="ml-1 size-3.5" />
                 </Button>
               )}

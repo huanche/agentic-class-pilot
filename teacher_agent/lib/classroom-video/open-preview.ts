@@ -1,4 +1,4 @@
-/** Save the embedded editor before asking the server to hash/render its document. */
+/** Give the ready editor a short chance to finish syncing before preview opens. */
 export async function flushEmbeddedClassroom(frame: HTMLIFrameElement, classroomId: string) {
   const requestId = crypto.randomUUID();
   await new Promise<void>((resolve, reject) => {
@@ -21,7 +21,7 @@ export async function flushEmbeddedClassroom(frame: HTMLIFrameElement, classroom
       if (m.event === 'saved') finish();
       else if (m.event === 'error') finish(new Error(m.error || '保存课件失败'));
     };
-    const timer = setTimeout(() => finish(new Error('保存课件超时，请稍后重试')), 45_000);
+    const timer = setTimeout(() => finish(new Error('保存课件超时')), 3_000);
     window.addEventListener('message', receive);
     frame.contentWindow?.postMessage(
       { channel: 'classroom-video-flush', classroomId, requestId },

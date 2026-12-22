@@ -23,6 +23,7 @@ import { CanvasArea } from '@/components/canvas/canvas-area';
 import { Roundtable } from '@/components/roundtable';
 import { PlaybackEngine, computePlaybackView, shouldAutoResumeLecture } from '@/lib/playback';
 import { preparePlaybackPage, type PreparedPlaybackPage } from '@/lib/playback/prepare-page';
+import { nativePptxPage } from '@/lib/onlyoffice/native-player';
 import type { EngineMode, TriggerEvent, Effect } from '@/lib/playback';
 import {
   canJumpWithinReconstructablePrefix,
@@ -145,6 +146,57 @@ export const PlaybackChromeRoot = forwardRef<PlaybackChromeRootHandle, PlaybackC
     }>();
     const activeBuffer = bufferedPage?.scene === currentScene ? bufferedPage : undefined;
     const buffering = !!currentScene && !activeBuffer?.page;
+    const pageReady = !!activeBuffer?.page;
+    const sceneIndex = scenes.findIndex((scene) => scene.id === currentSceneId);
+    const nextScene = sceneIndex >= 0 ? scenes[sceneIndex + 1] : undefined;
+    const nativeRevision = stage?.nativePptx
+      ? `${stage.nativePptx.sha256}:${stage.nativePptx.renderRevision ?? 0}`
+      : undefined;
+    const preloadedPage = useRef<{
+      scene: Scene;
+      nativeRevision?: string;
+      controller: AbortController;
+      result: Promise<PreparedPlaybackPage | null>;
+    } | null>(null);
+
+    useEffect(() => {
+      const previous = preloadedPage.current;
+      if (
+        previous &&
+        previous.nativeRevision === nativeRevision &&
+        (previous.scene === currentScene || (pageReady && previous.scene === nextScene))
+      ) return;
+
+      if (previous) {
+        previous.controller.abort();
+        void previous.result.then((page) => page?.release());
+        preloadedPage.current = null;
+      }
+      if (!pageReady || !nextScene) return;
+
+      const controller = new AbortController();
+      preloadedPage.current = {
+        scene: nextScene,
+        nativeRevision,
+        controller,
+        // Let the hidden iframe's mount effects settle before taking its driver.
+        result: Promise.resolve()
+          .then(() => {
+            controller.signal.throwIfAborted();
+            return preparePlaybackPage(stage, nextScene, controller.signal);
+          })
+          .catch(() => null),
+      };
+    }, [currentScene, nativeRevision, nextScene, pageReady, stage]);
+
+    useEffect(() => {
+      return () => {
+        const queued = preloadedPage.current;
+        queued?.controller.abort();
+        void queued?.result.then((page) => page?.release());
+        preloadedPage.current = null;
+      };
+    }, []);
     const [playbackCompleted, setPlaybackCompleted] = useState(false); // Distinguishes "never played" idle from "finished" idle
     const [lectureSpeech, setLectureSpeech] = useState<string | null>(null); // From PlaybackEngine (lecture)
     const [currentPlaybackActionIndex, setCurrentPlaybackActionIndex] = useState<number | null>(0);
@@ -717,8 +769,21 @@ export const PlaybackChromeRoot = forwardRef<PlaybackChromeRootHandle, PlaybackC
         if (currentScene) {
           setBufferedPage({ scene: currentScene });
           try {
-            prepared = await preparePlaybackPage(stage, currentScene, bufferingController.signal);
+            const queued = preloadedPage.current;
+            if (queued?.scene === currentScene && queued.nativeRevision === nativeRevision) {
+              preloadedPage.current = null;
+              const abort = () => queued.controller.abort();
+              bufferingController.signal.addEventListener('abort', abort, { once: true });
+              try {
+                prepared = (await queued.result) ?? undefined;
+              } finally {
+                bufferingController.signal.removeEventListener('abort', abort);
+              }
+            }
+            bufferingController.signal.throwIfAborted();
+            prepared ??= await preparePlaybackPage(stage, currentScene, bufferingController.signal);
           } catch (error) {
+            prepared?.release();
             if (!cancelled) {
               setBufferedPage({
                 scene: currentScene,
@@ -1062,7 +1127,7 @@ export const PlaybackChromeRoot = forwardRef<PlaybackChromeRootHandle, PlaybackC
       engineRef.current?.setPlaybackSpeed(playbackSpeed);
     }, [playbackSpeed]);
 
-    const pageTiming = usePagePlaybackTiming(currentScene, engineRef);
+    const pageTiming = usePagePlaybackTiming(currentScene, engineRef, activeBuffer?.page?.audio);
 
     /**
      * Handle discussion SSE — POST /api/chat and push events to engine
@@ -1266,7 +1331,7 @@ export const PlaybackChromeRoot = forwardRef<PlaybackChromeRootHandle, PlaybackC
 
     const currentSceneIndex = isPendingScene
       ? scenes.length
-      : scenes.findIndex((s) => s.id === currentSceneId);
+      : sceneIndex;
     const totalScenesCount = scenes.length + (canAdvanceToPendingSlot ? 1 : 0);
 
     // get action information
@@ -1612,6 +1677,8 @@ export const PlaybackChromeRoot = forwardRef<PlaybackChromeRootHandle, PlaybackC
             <CanvasArea
               key={bufferAttempt}
               currentScene={activeBuffer?.page?.scene ?? currentScene}
+              currentSceneNative={Boolean(nativePptxPage(stage, currentScene))}
+              preloadNativeScene={pageReady && nativePptxPage(stage, nextScene) ? nextScene : undefined}
               playbackBlocked={buffering || audioBlocked}
               studentPlayer={videoOnly}
               currentSceneIndex={currentSceneIndex}
