@@ -1,0 +1,157 @@
+name: pilot-local
+x-common: &common
+  restart: unless-stopped
+  logging: { driver: json-file, options: { max-size: "12m", max-file: "3" } }
+  mem_limit: 1g
+  init: true
+x-env: &env
+  DATABASE_URL: postgresql://pilot:${POSTGRES_PASSWORD:?required}@postgres:5432/pilot
+  REDIS_URL: redis://:${REDIS_PASSWORD:?required}@redis:6379
+  PILOT_ENV: ${PILOT_ENV:-dev}
+  PILOT_REVISION: ${PILOT_REVISION:-local}
+  MODEL_PROVIDER: ${MODEL_PROVIDER:-mock}
+  VIDEO_RENDER_GLOBAL_CONCURRENCY: ${VIDEO_RENDER_GLOBAL_CONCURRENCY:-2}
+  STORAGE_ROOT: /pilot/.runtime/files
+  S3_BUCKET: ${S3_BUCKET:-}
+  S3_ENDPOINT: ${S3_ENDPOINT:-}
+  AWS_REGION: ${AWS_REGION:-us-east-1}
+  AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+  AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+  TASK_TIMEOUT_MS: ${TASK_TIMEOUT_MS:-180000}
+  TASK_ATTEMPTS: ${TASK_ATTEMPTS:-3}
+  LEASE_MS: ${LEASE_MS:-30000}
+  RELAY_MS: ${RELAY_MS:-500}
+x-service: &service
+  <<: *common
+  image: pilot-runtime:${PILOT_REVISION:-local}
+  environment: *env
+  volumes: [files:/pilot/.runtime/files]
+  depends_on:
+    migrate: {condition: service_completed_successfully}
+    redis: {condition: service_started}
+  stop_grace_period: 90s
+x-provider: &provider
+  <<: *env
+  DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+  DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-chat}
+  QWEN_API_KEY: ${QWEN_API_KEY:-}
+  COMPATIBLE_BASE_URL: ${COMPATIBLE_BASE_URL:-}
+  COMPATIBLE_API_KEY: ${COMPATIBLE_API_KEY:-}
+  COMPATIBLE_MODEL: ${COMPATIBLE_MODEL:-}
+  PROVIDER_RPM: ${PROVIDER_RPM:-120}
+  USER_TOKENS: ${USER_TOKENS:-200000}
+  TEACHER_PROVIDER: ${TEACHER_PROVIDER:-default}
+  STUDENT_PROVIDER: ${STUDENT_PROVIDER:-default}
+  EMBEDDING_BASE_URL: ${EMBEDDING_BASE_URL:-}
+  EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+  EMBEDDING_MODEL: ${EMBEDDING_MODEL:-}
+  QWEN_MODEL: ${QWEN_MODEL:-qwen-plus}
+  DEEPSEEK_COST_PER_MILLION: ${DEEPSEEK_COST_PER_MILLION:-0}
+  QWEN_COST_PER_MILLION: ${QWEN_COST_PER_MILLION:-0}
+  COMPATIBLE_COST_PER_MILLION: ${COMPATIBLE_COST_PER_MILLION:-0}
+services:
+  postgres:
+    <<: *common
+    image: postgres:16-alpine
+    volumes: [database:/var/lib/postgresql/data]
+    environment: {POSTGRES_USER: pilot, POSTGRES_DB: pilot, POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?required}"}
+    command: ["postgres","-c","max_connections=180"]
+    healthcheck: {test: ["CMD","pg_isready","-U","pilot"], interval: 5s, timeout: 4s, retries: 15}
+  redis:
+    <<: *common
+    image: redis:7.4-alpine
+    volumes: [queue:/data]
+    environment: {REDIS_PASSWORD: "${REDIS_PASSWORD:?required}"}
+    command:
+      - sh
+      - -ec
+      - |
+        umask 077
+        printf 'requirepass %s\n' "$$REDIS_PASSWORD" > /data/pilot.conf
+        chown redis:redis /data/pilot.conf
+        exec docker-entrypoint.sh redis-server /data/pilot.conf --appendonly yes --appendfsync everysec --maxmemory 512mb --maxmemory-policy noeviction
+    healthcheck: {test: ["CMD-SHELL",'REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli ping | grep -q PONG'], interval: 4s, timeout: 3s, retries: 10}
+  migrate:
+    image: pilot-runtime:${PILOT_REVISION:-local}
+    build: {context: ., dockerfile: infra/docker/Dockerfile, target: runtime, args: { PILOT_DEPS: "${PILOT_DEPS:-base}" }}
+    environment: *env
+    depends_on:
+      postgres: {condition: service_healthy}
+    command: ["node","--import","tsx","infra/migrations/run.ts"]
+  api:
+    <<: *service
+    environment:
+      <<: *env
+      API_HOST: 0.0.0.0
+      AVAILABLE_MODELS: ${AVAILABLE_MODELS:-}
+      TEACHER_PROVIDER: ${TEACHER_PROVIDER:-default}
+      STUDENT_PROVIDER: ${STUDENT_PROVIDER:-default}
+      TTS_URL: ${TTS_URL:-}
+      WEB_ORIGIN: ${WEB_ORIGIN:-http://127.0.0.1:3410}
+      NATIVE_SECRET: ${NATIVE_SECRET:-}
+      TEACHER_INVITE: ${TEACHER_INVITE:-}
+    healthcheck: {test: ["CMD","node","-e","fetch('http://127.0.0.1:3411/api/health').then(r=>process.exit(+!r.ok))"], interval: 8s, timeout: 5s, retries: 12}
+  web:
+    <<: *common
+    image: pilot-web:${PILOT_REVISION:-local}
+    build: {context: ., dockerfile: infra/docker/Dockerfile, target: web, args: { PILOT_DEPS: "${PILOT_DEPS:-base}" }}
+    ports: ["127.0.0.1:${WEB_PORT:-3410}:3410"]
+    depends_on:
+      api: {condition: service_healthy}
+    healthcheck: {test: ["CMD","node","-e","fetch('http://127.0.0.1:3410/').then(r=>process.exit(+!r.ok))"], interval: 10s, timeout: 6s, retries: 12}
+  relay:
+    <<: *service
+    command: ["node","--import","tsx","apps/relay/main.ts"]
+    healthcheck: { test: ["CMD","node","--import","tsx","infra/docker/health.ts","relay"], interval: 20s, timeout: 8s, retries: 6 }
+    environment:
+      <<: *env
+  teacher-worker:
+    <<: *service
+    command: ["node","--import","tsx","apps/teacher-worker/main.ts"]
+    healthcheck: { test: ["CMD","node","--import","tsx","infra/docker/health.ts","teacher-agent"], interval: 20s, timeout: 8s, retries: 6 }
+    environment:
+      <<: *provider
+      TEACHER_AGENT_CONCURRENCY: ${TEACHER_AGENT_CONCURRENCY:-3}
+  student-worker:
+    <<: *service
+    command: ["node","--import","tsx","apps/student-worker/main.ts"]
+    healthcheck: { test: ["CMD","node","--import","tsx","infra/docker/health.ts","student-agent"], interval: 20s, timeout: 8s, retries: 6 }
+    environment:
+      <<: *provider
+      STUDENT_AGENT_CONCURRENCY: ${STUDENT_AGENT_CONCURRENCY:-20}
+  generation-worker:
+    <<: *service
+    command: ["node","--import","tsx","apps/generation-worker/main.ts"]
+    healthcheck: { test: ["CMD","node","--import","tsx","infra/docker/health.ts","courseware"], interval: 20s, timeout: 8s, retries: 6 }
+    environment:
+      <<: *provider
+      COURSEWARE_CONCURRENCY: ${COURSEWARE_CONCURRENCY:-2}
+  tts-worker:
+    <<: *service
+    command: ["node","--import","tsx","apps/tts-worker/main.ts"]
+    healthcheck: { test: ["CMD","node","--import","tsx","infra/docker/health.ts","tts"], interval: 20s, timeout: 8s, retries: 6 }
+    environment:
+      <<: *env
+      TTS_CONCURRENCY: ${TTS_CONCURRENCY:-4}
+      PROVIDER_RPM: ${PROVIDER_RPM:-120}
+      USER_TOKENS: ${USER_TOKENS:-200000}
+      TTS_MODEL: ${TTS_MODEL:-tts-1}
+      TTS_URL: ${TTS_URL:-}
+      TTS_KEY: ${TTS_KEY:-}
+      TTS_VOICE: ${TTS_VOICE:-}
+  video-worker:
+    <<: *service
+    command: ["node","--import","tsx","apps/video-worker/main.ts"]
+    healthcheck: { test: ["CMD","node","--import","tsx","infra/docker/health.ts","video-render"], interval: 20s, timeout: 8s, retries: 6 }
+    environment:
+      <<: *env
+      VIDEO_RENDER_CONCURRENCY: ${VIDEO_RENDER_CONCURRENCY:-2}
+      NATIVE_SECRET: ${NATIVE_SECRET:-}
+      ONLYOFFICE_ORIGIN: ${ONLYOFFICE_ORIGIN:-}
+    mem_limit: 3g
+    cpus: 2.0
+    shm_size: 512mb
+volumes:
+  queue:
+  database:
+  files:

@@ -1,0 +1,8 @@
+{
+  "name": "@pilot/tts-worker",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "cd ../.. && tsx apps/tts-worker/main.ts"
+  }
+}

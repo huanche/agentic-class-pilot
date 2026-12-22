@@ -1,0 +1,8 @@
+{
+  "name": "@pilot/relay",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "cd ../.. && tsx apps/relay/main.ts"
+  }
+}

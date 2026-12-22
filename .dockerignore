@@ -1,0 +1,14 @@
+**
+!package.json
+!pnpm-lock.yaml
+!pnpm-workspace.yaml
+!tsconfig.json
+!apps/**
+!packages/**
+!infra/**
+!teacher_agent/services/onlyoffice/**
+!tests/nest/**
+**/node_modules
+**/.next
+**/.env*
+**/.runtime

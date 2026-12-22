@@ -1,0 +1,6 @@
+{
+  "name": "@pilot/auth",
+  "private": true,
+  "type": "module",
+  "exports": "./index.ts"
+}

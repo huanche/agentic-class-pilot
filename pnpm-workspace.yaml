@@ -1,0 +1,16 @@
+packages:
+  - apps/*
+  - packages/*
+allowBuilds:
+  esbuild: true
+  sharp: true
+  '@nestjs/core': false
+  protobufjs: false
+  aws-sdk: false
+  unrs-resolver: false
+  '@google/genai': set this to true or false
+  '@scarf/scarf': set this to true or false
+  msgpackr-extract: set this to true or false
+strictDepBuilds: false
+minimumReleaseAge: 0
+verifyDepsBeforeRun: false

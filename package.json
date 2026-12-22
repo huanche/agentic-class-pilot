@@ -1,0 +1,58 @@
+{
+  "name": "@pilot/platform",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24 <25"
+  },
+  "packageManager": "pnpm@11.25.0",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "migrate": "tsx infra/migrations/run.ts",
+    "api": "tsx apps/api/main.ts",
+    "relay": "tsx apps/relay/main.ts",
+    "web": "next dev apps/web -p 3410",
+    "build": "next build apps/web --webpack",
+    "test": "tsx --test --test-concurrency=1 tests/nest/*.test.ts",
+    "load": "tsx tests/nest/load.ts",
+    "format": "prettier --write apps packages tests/nest infra/migrations/*.ts"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.1050.0",
+    "@earendil-works/pi-agent-core": "0.78.0",
+    "@earendil-works/pi-ai": "0.78.0",
+    "@nestjs/bullmq": "^11",
+    "@nestjs/common": "^11",
+    "@nestjs/core": "^11",
+    "@nestjs/platform-express": "^11",
+    "@nestjs/swagger": "^11",
+    "@node-rs/argon2": "^2.0.2",
+    "@xmldom/xmldom": "^0.9.8",
+    "bcryptjs": "^3.0.3",
+    "bullmq": "^5.70.0",
+    "dotenv": "^17.3.1",
+    "drizzle-orm": "^0.45.0",
+    "express": "5.2.1",
+    "ioredis": "^5.9.3",
+    "jszip": "^3.10.1",
+    "next": "16.3.3",
+    "pdfjs-dist": "^5.6.205",
+    "pg": "^8.18.0",
+    "playwright-core": "^1.60.0",
+    "react": "^19.2.4",
+    "react-dom": "^19.2.4",
+    "reflect-metadata": "^0.2.2",
+    "rxjs": "^7.8.2",
+    "tsx": "^4.21.0",
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "@types/express": "^5",
+    "@types/node": "^24",
+    "@types/pg": "^8",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "prettier": "^3.8.0",
+    "typescript": "~5.9.3"
+  }
+}
