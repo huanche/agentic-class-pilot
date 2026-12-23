@@ -1,3 +1,13 @@
+.history {
+  margin-bottom: 18px;
+  flex-wrap: wrap;
+}
+header a,
+.signin a {
+  color: var(--wine);
+  text-decoration: none;
+  font-size: 14px;
+}
 * {
   box-sizing: border-box;
 }
@@ -252,7 +262,17 @@ details[open] > summary {
 summary {
   font-weight: 600;
 }
-details > * + * {
+details > * + .history {
+  margin-bottom: 18px;
+  flex-wrap: wrap;
+}
+header a,
+.signin a {
+  color: var(--wine);
+  text-decoration: none;
+  font-size: 14px;
+}
+* {
   margin-top: 12px;
 }
 .upload {
@@ -447,7 +467,17 @@ details > * + * {
     overflow: auto;
     margin-bottom: 20px;
   }
-  aside > * {
+  aside > .history {
+    margin-bottom: 18px;
+    flex-wrap: wrap;
+  }
+  header a,
+  .signin a {
+    color: var(--wine);
+    text-decoration: none;
+    font-size: 14px;
+  }
+  * {
     white-space: nowrap;
   }
   aside form {
@@ -517,6 +547,16 @@ details > * + * {
   }
 }
 @media (prefers-reduced-motion: reduce) {
+  .history {
+    margin-bottom: 18px;
+    flex-wrap: wrap;
+  }
+  header a,
+  .signin a {
+    color: var(--wine);
+    text-decoration: none;
+    font-size: 14px;
+  }
   * {
     animation: none !important;
     transition: none !important;

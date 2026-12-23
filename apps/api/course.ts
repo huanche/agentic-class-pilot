@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { join } from 'node:path';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { db, all, one, sql, json, hash, type Row } from '../../packages/database/index';
+import { syncCourses, platform } from '../../packages/auth/platform';
 import { draftAccess, member } from '../../packages/auth/index';
 import { submit, view, emit } from '../../packages/queue/index';
 import type { Task } from '../../packages/database/schema';
@@ -25,11 +26,12 @@ export class CourseController {
       sql`insert into course(owner_id,tenant,title,code)values(${u.id},${u.tenant},${name},${code}) returning id,title,code`,
     );
   }
-  @Get() list(@Req() r: R) {
+  @Get() async list(@Req() r: R) {
     const u = r.user;
+    const ids = await syncCourses(u, r.headers.cookie);
     return all(
       db,
-      sql`select c.id,c.title,c.publication_id,case when owner_id=${u.id} then c.code end as code from course c left join member m on m.course_id=c.id and m.user_id=${u.id} where c.tenant=${u.tenant} and (owner_id=${u.id} or m.user_id is not null) order by c.created_at desc`,
+      sql`select c.id,c.title,c.publication_id,c.from_platform and c.id=any(${sql.param(ids)}::uuid[]) as history,case when owner_id=${u.id} then c.code end as code from course c left join member m on m.course_id=c.id and m.user_id=${u.id} where c.tenant=${u.tenant} and (owner_id=${u.id} or m.user_id is not null) and (${!platform} or not c.from_platform or c.id=any(${sql.param(ids)}::uuid[]) or not m.from_platform) order by c.created_at desc`,
     );
   }
   @Post('join') async join(@Req() r: R) {
@@ -40,7 +42,9 @@ export class CourseController {
       sql`select id,title from course where tenant=${u.tenant} and upper(code)=${code.toUpperCase()}`,
     );
     requireThat(c, 'INVALID_CODE', 404);
-    await db.execute(sql`insert into member values(${c.id},${u.id}) on conflict do nothing`);
+    await db.execute(
+      sql`insert into member(course_id,user_id) values(${c.id},${u.id}) on conflict do nothing`,
+    );
     return c;
   }
 }

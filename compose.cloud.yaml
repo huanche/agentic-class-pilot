@@ -1,0 +1,64 @@
+# Existing platform handles identity and historical courses. Only loopback is published.
+services:
+  postgres:
+    image: postgres:16
+  migrate:
+    build:
+      args:
+        PILOT_MEDIA: ${PILOT_MEDIA:-media}
+  api:
+    networks: [default, platform]
+    environment:
+      PLATFORM_SESSION_ORIGIN: ${PLATFORM_SESSION_ORIGIN:?required}
+    ports: ["127.0.0.1:${PILOT_API_PORT:-3411}:3411"]
+  web:
+    build:
+      args:
+        NEXT_PUBLIC_PILOT_BASE: /pilot
+        NEXT_PUBLIC_PLATFORM_SESSION: "1"
+    healthcheck:
+      test: ["CMD","node","-e","fetch('http://127.0.0.1:3410/pilot').then(r=>process.exit(+!r.ok))"]
+  generation-worker:
+    environment:
+      NATIVE_PREVIEWS: "1"
+  tts-worker:
+    networks: [default, platform]
+  video-worker:
+    environment:
+      ONLYOFFICE_ORIGIN: http://native-gateway
+    depends_on:
+      native-gateway: {condition: service_healthy}
+  native-player:
+    image: pilot-runtime:${PILOT_REVISION:?required}
+    command: ["node","--import","tsx","infra/docker/onlyoffice.ts"]
+    restart: unless-stopped
+    environment:
+      DOCUMENT_JWT: ${DOCUMENT_JWT:?required}
+      ONLYOFFICE_PLAYER_CONFIG: /tmp/pilot-player.json
+      ONLYOFFICE_PLAYER_INTERNAL: http://${PILOT_NATIVE_HOST:-pilot-source}:3213
+      TEACHER_INTERNAL_URL: http://api:3411
+      CLASSROOMS_ROOT: /pilot/.runtime/files/classrooms
+    networks:
+      default: {}
+      docs:
+        aliases: ["${PILOT_NATIVE_HOST:-pilot-source}"]
+    volumes: [files:/pilot/.runtime/files:ro]
+    mem_limit: 512m
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "2"}}
+  native-gateway:
+    image: caddy:2.10-alpine
+    command: ["caddy","run","--config","/etc/caddy/Caddyfile","--adapter","caddyfile"]
+    restart: unless-stopped
+    mem_limit: 192m
+    networks: [default, docs]
+    volumes: [./infra/cloud/Native.Caddyfile:/etc/caddy/Caddyfile:ro]
+    depends_on: [native-player]
+    healthcheck:
+      test: ["CMD-SHELL","wget -qO- http://127.0.0.1/onlyoffice/status | grep -q onlyoffice && wget -qO- http://127.0.0.1/onlyoffice-engine/healthcheck | grep -q true"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "2"}}
+networks:
+  platform: {external: true, name: agentic-migration-internal}
+  docs: {external: true, name: agentic-onlyoffice-lab}

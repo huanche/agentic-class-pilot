@@ -6,8 +6,7 @@ import { createDraft } from '../../packages/courseware/operations';
 import { view, control } from '../../packages/queue/index';
 import type { Task } from '../../packages/database/schema';
 import { key, request, requireThat } from '../../packages/contracts/index';
-import { param, role, token, type R, type Response } from './http';
-import { authenticate } from '../../packages/auth/index';
+import { param, role, identityFor, type R, type Response } from './http';
 
 export async function owned(r: R) {
   const t = await one<Task>(
@@ -118,7 +117,7 @@ export class EventController {
     };
     const heartbeat = setInterval(async () => {
       try {
-        await authenticate(token(r));
+        requireThat((await identityFor(r)).id === r.user.id);
         res.write(': heartbeat\n\n');
         await read();
       } catch {

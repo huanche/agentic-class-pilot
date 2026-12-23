@@ -1,3 +1,5 @@
+export const base = process.env.NEXT_PUBLIC_PILOT_BASE || '';
+export const linked = process.env.NEXT_PUBLIC_PLATFORM_SESSION === '1';
 export type Data = Record<string, any>;
 export const names: Record<string, string> = {
   LOGIN_REQUIRED: '请先登录',
@@ -15,11 +17,12 @@ export const names: Record<string, string> = {
   ONLYOFFICE_NOT_CONFIGURED: '原稿播放服务尚未配置',
   VERIFY_PROVIDER_RESULT: '需核对上次模型调用结果，已暂停重复调用',
   RESPONSE_REQUIRED: '请先填写本阶段的学习记录',
+  PLATFORM_UNAVAILABLE: '课程中心暂时不可用，请稍后再试',
   SERVICE_ERROR: '服务暂不可用，请稍后重试',
 };
 export async function api(path: string, body?: any, method?: string, key?: string) {
   const multi = body instanceof FormData;
-  const r = await fetch('/api/' + path, {
+  const r = await fetch(base + '/api/' + path, {
     method: method || (body ? 'POST' : 'GET'),
     headers: {
       ...(body && !multi ? { 'Content-Type': 'application/json' } : {}),
@@ -33,9 +36,9 @@ export async function api(path: string, body?: any, method?: string, key?: strin
   return data;
 }
 export function watch(path: string, callback: (kind: string, data: Data) => void) {
-  const source = new EventSource('/api/' + path + '/events');
+  const source = new EventSource(base + '/api/' + path + '/events');
   for (const kind of ['status', 'progress', 'message', 'tool', 'delta'])
     source.addEventListener(kind, (e: MessageEvent) => callback(kind, JSON.parse(e.data)));
   return () => source.close();
 }
-export const media = (id: string) => '/api/files/' + id;
+export const media = (id: string) => base + '/api/files/' + id;

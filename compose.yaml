@@ -33,6 +33,7 @@ x-service: &service
 x-provider: &provider
   <<: *env
   DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+  DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-}
   DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-chat}
   QWEN_API_KEY: ${QWEN_API_KEY:-}
   COMPATIBLE_BASE_URL: ${COMPATIBLE_BASE_URL:-}

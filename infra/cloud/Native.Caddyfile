@@ -1,0 +1,19 @@
+{
+  admin off
+  auto_https off
+}
+:80 {
+  handle /onlyoffice/* {
+    reverse_proxy native-player:3213
+  }
+  handle_path /onlyoffice-engine/* {
+    reverse_proxy agentic-onlyoffice-docs:80 {
+      header_up X-Forwarded-Host native-gateway/onlyoffice-engine
+      header_up X-Forwarded-Proto http
+      header_up -Cookie
+    }
+  }
+  handle {
+    respond 404
+  }
+}

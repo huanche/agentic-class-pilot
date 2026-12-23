@@ -142,6 +142,9 @@ export async function produce(
           },
           { role: 'user', content: prompt },
         ],
+        ...(p.name === 'deepseek' && /^deepseek-(v4-)?flash$/.test(p.model.id)
+          ? { thinking: { type: 'disabled' } }
+          : {}),
         response_format: { type: 'json_object' },
         temperature: 0.35,
       }),

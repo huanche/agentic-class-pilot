@@ -3,6 +3,7 @@ import { hash as password, verify } from '@node-rs/argon2';
 import { compare } from 'bcryptjs';
 import { db, sql, hash, one, type Tx } from '../database/index';
 import { type Person, requireThat, Failure } from '../contracts/index';
+import { checkPlatformCourse } from './platform';
 import { profile } from '../config/index';
 export const defaultTenant = '00000000-0000-4000-8000-000000000001';
 export async function register(email: string, secret: string, role: Person['role']) {
@@ -50,10 +51,12 @@ export function cookie(token: string) {
 export async function member(tx: Tx, u: Person, course: string, write = false) {
   const row = await one(
     tx,
-    sql`select c.* from course c where c.id=${course} and c.tenant=${u.tenant} and
+    sql`select c.*, exists(select 1 from member m where m.user_id=${u.id} and m.course_id=c.id and not m.from_platform) as new_enrollment from course c where c.id=${course} and c.tenant=${u.tenant} and
  ((c.owner_id=${u.id} and ${u.role === 'teacher'}) or (${!write && u.role === 'student'} and exists(select 1 from member m where m.user_id=${u.id} and m.course_id=c.id)))`,
   );
   requireThat(row);
+  if (row.from_platform && (write || !row.new_enrollment))
+    await checkPlatformCourse(u, course, row.owner_id);
   return row;
 }
 export async function draftAccess(tx: Tx, u: Person, id: string, lock = false) {

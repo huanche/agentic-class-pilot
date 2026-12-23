@@ -1,6 +1,7 @@
 import type { NextConfig } from 'next';
 const config: NextConfig = {
   devIndicators: false,
+  basePath: process.env.NEXT_PUBLIC_PILOT_BASE || '',
   experimental: { proxyClientMaxBodySize: '66mb', cpus: 2 },
   async rewrites() {
     return [

@@ -14,7 +14,8 @@ import {
 import type { Request, Response } from 'express';
 import { z } from 'zod';
 import { db, sql, one, hash } from '../../packages/database/index';
-import { authenticate, login, register, cookie } from '../../packages/auth/index';
+import { platform, platformUser } from '../../packages/auth/platform';
+import { authenticate, login, register, cookie, defaultTenant } from '../../packages/auth/index';
 import { Failure, requireThat, id, type Person } from '../../packages/contracts/index';
 import { profile, config } from '../../packages/config/index';
 export type R = Request & { user: Person };
@@ -26,6 +27,8 @@ export function token(r: Request) {
     ''
   );
 }
+export const identityFor = (r: R) =>
+  platform ? platformUser(r.headers.cookie, defaultTenant) : authenticate(token(r));
 export const param = (r: Request, name = 'id') => id.parse(r.params[name]);
 export function role(r: R, role: Person['role']) {
   requireThat(r.user.role === role);
@@ -35,7 +38,7 @@ export function role(r: R, role: Person['role']) {
 export class Gate implements CanActivate {
   async canActivate(ctx: ExecutionContext) {
     const r = ctx.switchToHttp().getRequest<R>();
-    if (r.method !== 'GET' && r.headers.origin) {
+    if (r.method !== 'GET' && (platform || r.headers.origin)) {
       const expected = process.env.WEB_ORIGIN || 'http://127.0.0.1:3410';
       requireThat(
         r.headers.origin === expected ||
@@ -43,9 +46,10 @@ export class Gate implements CanActivate {
         'INVALID_ORIGIN',
       );
     }
+    if (platform) requireThat(!r.path.toLowerCase().startsWith('/api/auth/'), 'PLATFORM_SIGN_IN', 404);
     if (['/api/health', '/api/auth/login', '/api/auth/register', '/api/classroom'].includes(r.path))
       return true;
-    r.user = await authenticate(token(r));
+    r.user = await identityFor(r);
     return true;
   }
 }
@@ -91,6 +95,7 @@ const credentials = z.object({
 @Controller('auth')
 export class AuthController {
   @Post('register') async signup(@Req() r: R) {
+    requireThat(!platform, 'PLATFORM_SIGN_IN', 404);
     const b = credentials
       .extend({ role: z.enum(['teacher', 'student']), invite: z.string().optional() })
       .parse(r.body);
@@ -99,6 +104,7 @@ export class AuthController {
     return register(b.email, b.password, b.role);
   }
   @Post('login') async signin(@Req() r: R, @Res() res: Response) {
+    requireThat(!platform, 'PLATFORM_SIGN_IN', 404);
     const b = credentials.parse(r.body);
     const result = await login(b.email, b.password);
     res.setHeader('Set-Cookie', cookie(result.token));

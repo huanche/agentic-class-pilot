@@ -1,0 +1,22 @@
+# BEGIN PILOT CLOUD
+  @pilotHome path / /teacher /teacher/ /student /student/
+  handle @pilotHome {
+    header Cache-Control "no-store"
+    redir /pilot?{query} 302
+  }
+  @pilotInternal path /pilot/api/classroom* /pilot/api/auth/* /pilot/api/docs* /pilot/api/openapi.json
+  handle @pilotInternal {
+    respond 404
+  }
+  handle /pilot/api/* {
+    uri strip_prefix /pilot
+    header Cache-Control "private, no-store"
+    reverse_proxy 127.0.0.1:3411 {
+      flush_interval -1
+    }
+  }
+  @pilotApp path /pilot /pilot/*
+  handle @pilotApp {
+    reverse_proxy 127.0.0.1:3410
+  }
+  # END PILOT CLOUD

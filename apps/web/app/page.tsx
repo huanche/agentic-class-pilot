@@ -3,7 +3,8 @@ import { useState, useEffect, type FormEvent } from 'react';
 import { Workspace } from './workspace';
 import { Chat } from './chat';
 import { Player } from './player';
-import { api, type Data } from './client';
+import { History, signIn, signOut, joinCourse } from './platform';
+import { api, linked, type Data } from './client';
 
 function Admin() {
   const [tasks, list] = useState<Data[]>([]),
@@ -94,7 +95,9 @@ function Student({ course }: { course: Data }) {
       ) : !pub ? (
         <p>正在读取已发布的课件…</p>
       ) : pub.status === 'unpublished' ? (
-        <p className="notice">等待教师发布课件。</p>
+        <p className="notice">
+          {course.history ? '本工作台还没有新课件，可进入原课堂查看已发布内容。' : '等待教师发布课件。'}
+        </p>
       ) : (
         <>
           {watch ? (
@@ -128,11 +131,14 @@ export default function Home() {
   }
   useEffect(() => {
     api('me')
-      .then(account)
+      .then((v) => {
+        if (linked) localStorage.setItem('platform_session_known', '1');
+        account(v);
+      })
       .catch(() => account(null));
     api('health')
       .then((v) => mode(v.model))
-      .catch(() => fail('请检查本地 API 服务'));
+      .catch(() => fail('课堂服务暂时不可用，请稍后重试'));
   }, []);
   useEffect(() => {
     if (user) void load();
@@ -146,9 +152,10 @@ export default function Home() {
     try {
       if (!user) {
         if (signup) await api('auth/register', data);
-        account(await api('auth/login', data));
+        account(linked ? await signIn(data) : await api('auth/login', data));
       } else {
-        await api(teacher ? 'courses' : 'courses/join', data);
+        if (linked && !teacher) await joinCourse(data);
+        else await api(teacher ? 'courses' : 'courses/join', data);
         form.reset();
         await load();
       }
@@ -218,7 +225,7 @@ export default function Home() {
           </div>
         </section>
         <form onSubmit={submit}>
-          <small>AGENTIC CLASS PILOT　/　LOCAL</small>
+          <small>AGENTIC CLASS PILOT{linked ? '' : '　/　LOCAL'}</small>
           <h1>{signup ? '注册账号' : '登录课堂'}</h1>
           <label>
             邮箱
@@ -263,12 +270,17 @@ export default function Home() {
           <button
             type="button"
             onClick={() => {
+              if (linked) {
+                window.location.assign('/signup');
+                return;
+              }
               join(!signup);
               fail('');
             }}
           >
-            {signup ? '已有账号，返回登录' : '注册本地账号'}
+            {signup ? '已有账号，返回登录' : linked ? '注册账号' : '注册本地账号'}
           </button>
+          {linked && <a href="/recover-password">找回密码</a>}
           {model === 'mock' && <small>本地验证模式 · 模型回答为模拟内容</small>}
         </form>
       </main>
@@ -278,10 +290,19 @@ export default function Home() {
       <header>
         {logo}
         <span className="spacer" />
+        {linked && (
+          <a href={teacher ? '/courses' : user.role === 'admin' ? '/admin' : '/my-courses'}>课程中心</a>
+        )}
         {model === 'mock' && <small>本地模拟模型</small>}
         <button
           onClick={async () => {
-            await api('auth/logout', {});
+            try {
+              if (linked) await signOut();
+              else await api('auth/logout', {});
+            } catch (e) {
+              fail((e as Error).message);
+              return;
+            }
             account(null);
             list([]);
             pick(undefined);
@@ -318,6 +339,9 @@ export default function Home() {
               {error && <p role="alert">{error}</p>}
             </aside>
             <article>
+              {linked && course?.history && (
+                <History key={'history' + course.id} course={course} teacher={teacher} />
+              )}
               {course ? (
                 teacher ? (
                   <Workspace key={course.id} course={course} />

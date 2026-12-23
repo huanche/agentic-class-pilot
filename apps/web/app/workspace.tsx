@@ -164,7 +164,7 @@ export function Workspace({ course }: { course: Data }) {
         <h1>{course.title}</h1>
         <span className="spacer" />
         <small>
-          选课码　<b>{course.code}</b>
+          {course.history ? '新版选课码' : '选课码'}　<b>{course.code}</b>
         </small>
       </div>
       {error && <p role="alert">{error}</p>}
