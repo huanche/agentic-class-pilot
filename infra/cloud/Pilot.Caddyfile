@@ -2,7 +2,7 @@
   @pilotHome path / /teacher /teacher/ /student /student/
   handle @pilotHome {
     header Cache-Control "no-store"
-    redir /pilot?{query} 302
+    redir * /pilot?{query} 302
   }
   @pilotInternal path /pilot/api/classroom* /pilot/api/auth/* /pilot/api/docs* /pilot/api/openapi.json
   handle @pilotInternal {

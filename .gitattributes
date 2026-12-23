@@ -1,4 +1,5 @@
 scripts/mainland/* text eol=lf
+infra/cloud/** text eol=lf
 .github/workflows/mainland*.yml text eol=lf
 
 # Generators write LF bytes; keep runtime mirrors consistent on Windows too.

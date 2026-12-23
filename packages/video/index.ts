@@ -24,24 +24,23 @@ export async function nativeFrame(page: BrowserPage, draft: string, id: string) 
   if (!root) throw new Failure('ONLYOFFICE_NOT_CONFIGURED');
   const origin = new URL(root).origin;
   const expires = String(Date.now() + 300000);
-  await page
-    .context()
-    .addCookies([
-      {
-        name: 'agentedu_session',
-        value: 'render.' + draft + '.' + expires + '.' + signedNative(draft, expires),
-        url: origin,
-        httpOnly: true,
-      },
-    ]);
+  await page.context().addCookies([
+    {
+      name: 'agentedu_session',
+      value: 'render.' + draft + '.' + expires + '.' + signedNative(draft, expires),
+      url: origin,
+      httpOnly: true,
+    },
+  ]);
   const url = origin + '/onlyoffice/frame?classroom=' + draft + '&scene=' + id;
-  await page.route(origin + '/recording-shell', (route) =>
-    route.fulfill({
-      contentType: 'text/html',
-      body: '<style>*{margin:0;border:0}iframe{width:100vw;height:100vh}</style><iframe></iframe>',
-    }),
+  // A synthetic navigation has no network address space. Chromium then blocks
+  // the real private iframe. Establish the gateway origin via the player first.
+  const status = await page.goto(origin + '/onlyoffice/status', { timeout: 15000 });
+  if (!status?.ok() || new URL(page.url()).origin !== origin || !(await status.json()).enabled)
+    throw new Failure('NATIVE_NOT_READY', true);
+  await page.setContent(
+    '<style>*{margin:0;border:0}iframe{width:100vw;height:100vh}</style><iframe></iframe>',
   );
-  await page.goto(origin + '/recording-shell');
   await page.evaluate(
     ({ url, id }) =>
       new Promise<void>((ok, fail) => {
@@ -122,18 +121,16 @@ export async function video(t: Task, signal: AbortSignal, report: Report): Promi
         if (content.native && cue.id.startsWith('onlyoffice-click-')) {
           await page.evaluate(
             ({ i, id }) => {
-              document
-                .querySelector('iframe')!
-                .contentWindow!.postMessage(
-                  {
-                    channel: 'agentic-native-pptx-v1',
-                    sceneId: id,
-                    command: 'seek',
-                    step: i + 1,
-                    id: i + 1,
-                  },
-                  location.origin,
-                );
+              document.querySelector('iframe')!.contentWindow!.postMessage(
+                {
+                  channel: 'agentic-native-pptx-v1',
+                  sceneId: id,
+                  command: 'seek',
+                  step: i + 1,
+                  id: i + 1,
+                },
+                location.origin,
+              );
             },
             { i, id: p.id },
           );

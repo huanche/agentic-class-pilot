@@ -222,10 +222,14 @@ export async function generate(t: Task, signal: AbortSignal): Promise<Commit> {
     '前后文 ' + JSON.stringify(p.outline.slice(Math.max(0, p.n - 2), p.n + 1)),
     '原稿 ' + JSON.stringify(s).slice(0, 30000),
     native
-      ? '严格按每次原稿点击各写一段，数量为 ' + sections.length + '。卡片退出再讲正文。'
+      ? s.clicks.length
+        ? '严格按每次原稿点击各写一段，数量为 ' + sections.length + '。卡片退出再讲正文。'
+        : '这是静态原稿，整页只需一段口播。'
       : '给出1到6个有信息量的画面元素，每个元素配一段口播，先显示再讲。',
     l.quiz ? '附一题单选或判断，answer是从0开始的选项下标。口播不透露答案。' : '省略 quiz。',
-    '仅输出 JSON {"segments":[{"label":"画面短句","text":"口播"}],"quiz":{"question":"题干","options":["对","错"],"answer":0,"explanation":"解析"}}',
+    l.quiz
+      ? '仅输出 JSON {"segments":[{"label":"画面短句","text":"口播"}],"quiz":{"question":"题干","options":["对","错"],"answer":0,"explanation":"解析"}}'
+      : '仅输出 JSON {"segments":[{"label":"画面短句","text":"口播"}]}。',
   ].join('\n');
   const example = {
     segments: sections.map((v) => ({
@@ -249,10 +253,18 @@ export async function generate(t: Task, signal: AbortSignal): Promise<Commit> {
         .array(z.object({ label: field, text: field }))
         .min(1)
         .max(native ? 200 : 6),
-      quiz: examination.optional(),
+      quiz: l.quiz
+        ? examination
+        : z
+            .unknown()
+            .optional()
+            .transform(() => undefined),
     })
     .parse(await produce(t, p.model, prompt, example, signal));
-  if ((native && out.segments.length !== sections.length) || l.quiz !== !!out.quiz)
+  if (
+    (native && s.clicks.length > 0 && out.segments.length !== s.clicks.length) ||
+    l.quiz !== !!out.quiz
+  )
     throw new Failure('SCRIPT_ALIGNMENT');
   const content: Page = {
     native,

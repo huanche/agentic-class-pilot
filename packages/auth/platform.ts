@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
-import { db, sql, one, mutex, type Tx } from '../database/index';
+import { db, sql, one, all, mutex, type Tx } from '../database/index';
 import { Failure, requireThat, id, type Person } from '../contracts/index';
 
 export const platform = process.env.PLATFORM_SESSION_ORIGIN;
@@ -86,8 +86,17 @@ export async function syncCourses(user: Person, cookie?: string) {
   return db.transaction(async (tx) => {
     await mutex(tx, 'roster:' + user.id);
     const ids: string[] = [];
+    const archived = new Set(
+      (
+        await all(
+          tx,
+          sql`select source_key from legacy_ref where source='archived.course' and owner_id=${user.id}`,
+        )
+      ).map((row) => row.source_key),
+    );
     for (const c of [...response.data].sort((a, b) => a.id.localeCompare(b.id))) {
       requireThat(teacher ? c.owner_id === user.id : c.owner_id !== user.id);
+      if (teacher && archived.has(c.id)) continue;
       if (!teacher)
         await tx.execute(sql`insert into account(id,tenant,email,passwd,role,active)
         values(${c.owner_id},${user.tenant},${c.owner_id + '@platform.invalid'},'!platform','teacher',false)
