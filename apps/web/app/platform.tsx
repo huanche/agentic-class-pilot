@@ -4,7 +4,7 @@ import { useState } from 'react';
 import { api, type Data } from './client';
 
 // The existing platform issues its HttpOnly cookie. No bearer token is retained.
-async function request(path: string, options?: RequestInit) {
+export async function request(path: string, options?: RequestInit) {
   const r = await fetch('/api/v1/' + path, {
     ...options,
     credentials: 'same-origin',
@@ -16,7 +16,7 @@ async function request(path: string, options?: RequestInit) {
     throw Error(typeof data?.detail === 'string' ? data.detail : '课程中心暂时不可用，请稍后重试');
   return data;
 }
-async function csrf() {
+export async function csrf() {
   const data = await request('login/session');
   if (!data?.csrfToken) throw Error('请重新登录');
   return { 'X-CSRF-Token': data.csrfToken };

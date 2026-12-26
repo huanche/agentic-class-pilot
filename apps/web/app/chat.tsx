@@ -4,11 +4,13 @@ import { api, watch, type Data } from './client';
 export function Chat({
   courseId,
   publication,
+  historyId,
   draft,
   changed,
 }: {
   courseId: string;
   publication?: string;
+  historyId?: string;
   draft?: Data;
   changed?: (id: string) => void;
 }) {
@@ -26,7 +28,10 @@ export function Chat({
       .then(async (xs) => {
         const found = xs
           .filter(
-            (x: Data) => x.course_id === courseId && (!publication || x.publication_id === publication),
+            (x: Data) =>
+              x.course_id === courseId &&
+              (x.history_id || null) === (historyId || null) &&
+              (!publication || x.publication_id === publication),
           )
           .at(-1);
         if (found && mounted) {
@@ -40,12 +45,12 @@ export function Chat({
       mounted = false;
       stop.current();
     };
-  }, [courseId, publication]);
+  }, [courseId, publication, historyId]);
   async function send() {
     lock(true);
     stream('');
     try {
-      const s = session || (await api('agent/sessions', { courseId }));
+      const s = session || (await api('agent/sessions', { courseId, historyId }));
       const url = 'agent/sessions/' + s.id + '/messages';
       const operation =
         render && draft ? { kind: 'render', draftId: draft.id, revision: draft.revision } : undefined;

@@ -1,3 +1,4 @@
+import { checkHistory } from './history';
 import { Controller, Post, Get, Req } from '@nestjs/common';
 import { z } from 'zod';
 import { db, all, one, sql, json, type Tx } from '../../packages/database/index';
@@ -107,17 +108,19 @@ export class ChatController {
   @Post() create(@Req() r: R) {
     return db.transaction(async (tx) => {
       const c = await member(tx, r.user, id.parse(r.body.courseId));
-      if (r.user.role === 'student') requireThat(c.publication_id, 'NO_PUBLICATION', 409);
+      const history = r.user.role === 'student' && r.body.historyId ? id.parse(r.body.historyId) : null;
+      if (history) await checkHistory(r, tx, c.id, history);
+      else if (r.user.role === 'student') requireThat(c.publication_id, 'NO_PUBLICATION', 409);
       return one(
         tx,
-        sql`insert into conversation(user_id,course_id,publication_id)values(${r.user.id},${c.id},${r.user.role === 'student' ? c.publication_id : null}) returning id,revision`,
+        sql`insert into conversation(user_id,course_id,publication_id,history_id)values(${r.user.id},${c.id},${r.user.role === 'student' && !history ? c.publication_id : null},${history}) returning id,revision`,
       );
     });
   }
   @Get() list(@Req() r: R) {
     return all(
       db,
-      sql`select id,course_id,revision,publication_id from conversation where user_id=${r.user.id}`,
+      sql`select id,course_id,revision,publication_id,history_id from conversation where user_id=${r.user.id} and editor_session is null`,
     );
   }
   @Get(':id/messages') messages(@Req() r: R) {
@@ -137,11 +140,13 @@ export class ChatController {
     return db.transaction(async (tx) => {
       const session = await one(
         tx,
-        sql`select * from conversation where id=${s} and user_id=${u.id} for update`,
+        sql`select * from conversation where id=${s} and user_id=${u.id} and editor_session is null for update`,
       );
       requireThat(session);
       const c = await member(tx, u, session.course_id);
-      if (u.role === 'student')
+      if (u.role === 'student' && session.history_id)
+        await checkHistory(r, tx, c.id, session.history_id);
+      else if (u.role === 'student')
         requireThat(c.publication_id === session.publication_id, 'PUBLICATION_CHANGED', 409);
       const input = { ...b, session: s };
       const previous = await existing(tx, u, k, input);

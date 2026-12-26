@@ -1,5 +1,39 @@
-# Existing platform handles identity and historical courses. Only loopback is published.
+# The gateway, authenticated platform adapter and API only listen on loopback.
+x-model: &model
+  env_file:
+    - path: ${PILOT_SECRETS_DIR:-/srv/pilot-cloud}/model.env
+      format: raw
+  networks: [default, platform]
 services:
+  platform:
+    image: pilot-runtime:${PILOT_REVISION:?required}
+    command: ["node","--import","tsx","apps/platform/main.ts"]
+    network_mode: host
+    restart: unless-stopped
+    init: true
+    mem_limit: 768m
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "2"}}
+    env_file:
+      - path: ${PILOT_SECRETS_DIR:-/srv/pilot-cloud}/platform.env
+        format: raw
+      - path: ${PILOT_SECRETS_DIR:-/srv/pilot-cloud}/model.env
+        format: raw
+    environment:
+      WEB_ORIGIN: ${WEB_ORIGIN:?required}
+      TEACHER_URL: http://127.0.0.1:3200
+      PLATFORM_PORT: ${PILOT_PLATFORM_PORT:-3420}
+      PILOT_API_ORIGIN: http://127.0.0.1:${PILOT_API_PORT:-3411}
+      PILOT_ENV: production
+      PILOT_REVISION: ${PILOT_REVISION:?required}
+    healthcheck:
+      test: ["CMD","node","-e","fetch('http://127.0.0.1:'+process.env.PLATFORM_PORT+'/api/v1/utils/health-check').then(r=>process.exit(+!r.ok))"]
+      interval: 8s
+      timeout: 5s
+      retries: 12
+  teacher-worker:
+    <<: *model
+  student-worker:
+    <<: *model
   postgres:
     image: postgres:16
   migrate:
@@ -7,7 +41,7 @@ services:
       args:
         PILOT_MEDIA: ${PILOT_MEDIA:-media}
   api:
-    networks: [default, platform]
+    <<: *model
     environment:
       PLATFORM_SESSION_ORIGIN: ${PLATFORM_SESSION_ORIGIN:?required}
     ports: ["127.0.0.1:${PILOT_API_PORT:-3411}:3411"]
@@ -19,6 +53,7 @@ services:
     healthcheck:
       test: ["CMD","node","-e","fetch('http://127.0.0.1:3410/pilot').then(r=>process.exit(+!r.ok))"]
   generation-worker:
+    <<: *model
     environment:
       NATIVE_PREVIEWS: "1"
   tts-worker:

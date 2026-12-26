@@ -18,7 +18,7 @@ const courseInfo = z.object({
   created_at: z.string().nullish(),
 });
 
-async function readPlatform(cookie: string | undefined, path: string) {
+export async function readPlatform(cookie: string | undefined, path: string) {
   const session = cookie?.match(/(?:^|;\s*)agentedu_session=([\w-]{32,128})(?:;|$)/)?.[1];
   requireThat(platform && session, 'LOGIN_REQUIRED', 401);
   const res = await fetch(new URL('/api/v1/' + path, platform), {

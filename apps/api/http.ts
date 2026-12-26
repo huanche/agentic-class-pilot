@@ -12,6 +12,7 @@ import {
   HttpException,
 } from '@nestjs/common';
 import type { Request, Response } from 'express';
+import { timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { db, sql, one, hash } from '../../packages/database/index';
 import { platform, platformUser } from '../../packages/auth/platform';
@@ -38,6 +39,18 @@ export function role(r: R, role: Person['role']) {
 export class Gate implements CanActivate {
   async canActivate(ctx: ExecutionContext) {
     const r = ctx.switchToHttp().getRequest<R>();
+    if (r.path === '/api/internal/editor/turn' && r.method === 'POST') {
+      const key = process.env.PILOT_MODEL_SERVICE_KEY;
+      const supplied = r.headers['x-pilot-key'];
+      requireThat(
+        platform &&
+          key &&
+          typeof supplied === 'string' &&
+          Buffer.byteLength(supplied) === Buffer.byteLength(key) &&
+          timingSafeEqual(Buffer.from(key), Buffer.from(supplied)),
+      );
+      return true;
+    }
     if (r.method !== 'GET' && (platform || r.headers.origin)) {
       const expected = process.env.WEB_ORIGIN || 'http://127.0.0.1:3410';
       requireThat(

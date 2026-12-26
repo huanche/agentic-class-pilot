@@ -1,7 +1,7 @@
 'use client';
 
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useRouter } from 'next/navigation';
+import { useRouter, useSearchParams } from 'next/navigation';
 import { AnimatePresence, Reorder, motion, useReducedMotion } from 'motion/react';
 import { PanelLeftClose, PanelLeftOpen } from 'lucide-react';
 import { toast } from 'sonner';
@@ -40,6 +40,7 @@ const DELETED_SCENE_UNDO_MS = 5000;
 export function SlideNavRail() {
   const { t } = useI18n();
   const router = useRouter();
+  const embedded = !!useSearchParams()?.get('embedded');
   const scenes = useStageStore.use.scenes();
   const currentSceneId = useStageStore.use.currentSceneId();
   const setCurrentSceneId = useStageStore.use.setCurrentSceneId();
@@ -394,6 +395,8 @@ export function SlideNavRail() {
         {!collapsed && (
           <button
             type="button"
+            disabled={embedded}
+            style={embedded ? {display: 'none'} : undefined}
             onClick={() => router.push('/')}
             title={t('generation.backToHome')}
             className="flex items-center gap-2 cursor-pointer rounded-lg px-1.5 -mx-1.5 py-1 -my-1 hover:bg-gray-100/80 dark:hover:bg-gray-800/60 active:scale-[0.97] transition-all duration-150"

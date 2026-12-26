@@ -2,7 +2,7 @@
 
 import { ArrowLeft, Clock3 } from 'lucide-react';
 import { useI18n } from '@/lib/hooks/use-i18n';
-import { useRouter } from 'next/navigation';
+import { useRouter, useSearchParams } from 'next/navigation';
 import type { StageMode } from '@/lib/types/stage';
 import { HeaderControls } from './stage/header-controls';
 import type { ReactNode } from 'react';
@@ -26,12 +26,15 @@ export function Header({
 }: HeaderProps) {
   const { t } = useI18n();
   const router = useRouter();
+  const embedded = !!useSearchParams()?.get('embedded');
 
   return (
     <>
       <header className="h-20 px-8 flex items-center justify-between z-10 bg-transparent gap-4">
         <div className="flex items-center gap-3 min-w-0 flex-1">
           <button
+            disabled={embedded}
+            style={embedded ? {display: 'none'} : undefined}
             onClick={() => router.push('/')}
             className="shrink-0 p-2 rounded-lg text-gray-400 dark:text-gray-500 hover:bg-gray-100 dark:hover:bg-gray-800 hover:text-gray-700 dark:hover:text-gray-300 transition-colors"
             title={t('generation.backToHome')}

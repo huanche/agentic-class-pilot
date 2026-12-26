@@ -1,5 +1,7 @@
 'use client';
 import { useState, useEffect, type FormEvent } from 'react';
+import { PublishedLessons, Report } from './legacy-learning';
+import { Users, Settings } from './accounts';
 import { Workspace } from './workspace';
 import { Chat } from './chat';
 import { Player } from './player';
@@ -88,6 +90,7 @@ function Student({ course }: { course: Data }) {
   return (
     <>
       <h1>{course.title}</h1>
+      {linked && course.history && <PublishedLessons course={course} />}
       {error ? (
         <p role="alert">
           {error}　<button onClick={read}>重新加载</button>
@@ -95,9 +98,9 @@ function Student({ course }: { course: Data }) {
       ) : !pub ? (
         <p>正在读取已发布的课件…</p>
       ) : pub.status === 'unpublished' ? (
-        <p className="notice">
-          {course.history ? '本工作台还没有新课件，可进入原课堂查看已发布内容。' : '等待教师发布课件。'}
-        </p>
+        course.history ? null : (
+          <p className="notice">等待教师发布课件。</p>
+        )
       ) : (
         <>
           {watch ? (
@@ -124,7 +127,8 @@ export default function Home() {
     try {
       const data = await api('courses');
       list(data);
-      pick(data[0]);
+      const preferred = new URLSearchParams(location.search).get('course');
+      pick(data.find((c: Data) => c.id === preferred) || data[0]);
     } catch (e) {
       fail((e as Error).message);
     }
@@ -271,7 +275,7 @@ export default function Home() {
             type="button"
             onClick={() => {
               if (linked) {
-                window.location.assign('/signup');
+                window.location.assign('/pilot/signup');
                 return;
               }
               join(!signup);
@@ -280,7 +284,7 @@ export default function Home() {
           >
             {signup ? '已有账号，返回登录' : linked ? '注册账号' : '注册本地账号'}
           </button>
-          {linked && <a href="/recover-password">找回密码</a>}
+          {linked && <a href="/pilot/recover">找回密码</a>}
           {model === 'mock' && <small>本地验证模式 · 模型回答为模拟内容</small>}
         </form>
       </main>
@@ -290,9 +294,7 @@ export default function Home() {
       <header>
         {logo}
         <span className="spacer" />
-        {linked && (
-          <a href={teacher ? '/courses' : user.role === 'admin' ? '/admin' : '/my-courses'}>课程中心</a>
-        )}
+        {linked && <a href="/pilot">课程中心</a>}
         {model === 'mock' && <small>本地模拟模型</small>}
         <button
           onClick={async () => {
@@ -314,14 +316,24 @@ export default function Home() {
       </header>
       <main className="desk">
         {user.role === 'admin' ? (
-          <Admin />
+          <article style={{ gridColumn: '1 / -1' }}>
+            {linked && <Users />}
+            <Admin />
+          </article>
         ) : (
           <>
             <aside>
               <small>{teacher ? '教师工作区' : '学生学习空间'}</small>
               <h2>我的课程</h2>
               {courses.map((c) => (
-                <button aria-pressed={course?.id === c.id} key={c.id} onClick={() => pick(c)}>
+                <button
+                  aria-pressed={course?.id === c.id}
+                  key={c.id}
+                  onClick={() => {
+                    pick(c);
+                    history.replaceState(null, '', '?course=' + encodeURIComponent(c.id));
+                  }}
+                >
                   {c.title}
                 </button>
               ))}
@@ -337,14 +349,18 @@ export default function Home() {
                 <button disabled={busy}>{teacher ? '＋ 创建' : '加入 →'}</button>
               </form>
               {error && <p role="alert">{error}</p>}
+              {linked && <Settings />}
             </aside>
             <article>
-              {linked && course?.history && (
+              {linked && teacher && course?.history && (
                 <History key={'history' + course.id} course={course} teacher={teacher} />
               )}
               {course ? (
                 teacher ? (
-                  <Workspace key={course.id} course={course} />
+                  <>
+                    <Report course={course} key={'report' + course.id} />
+                    <Workspace key={course.id} course={course} />
+                  </>
                 ) : (
                   <Student key={course.id} course={course} />
                 )

@@ -1,7 +1,7 @@
 import { Agent, type StreamFn } from '@earendil-works/pi-agent-core';
 import { createAssistantMessageEventStream, Type, type AssistantMessage } from '@earendil-works/pi-ai';
 import { one, db, sql, all } from '../database/index';
-import { provider, receipt } from '../model-provider/index';
+import { userProvider, receipt } from '../model-provider/index';
 import type { Task } from '../database/schema';
 import { teacherHarness } from '../teacher-harness/index';
 import { studentHarness } from '../student-harness/index';
@@ -59,7 +59,7 @@ export async function runAgent(
           sql`select operation->>'kind' kind from teacher_grant where task_id=${t.id} and consumed_at is null`,
         )
       : null;
-  const p = provider(process.env[t.type.toUpperCase() + '_PROVIDER'] || 'default');
+  const p = await userProvider(t, process.env[t.type.toUpperCase() + '_PROVIDER'] || 'default');
   return receipt(t, 'dialog', p.name, p.model.id, async (key) => {
     let requested = false;
     const authorized = grant

@@ -36,6 +36,7 @@
     "ioredis": "^5.9.3",
     "jszip": "^3.10.1",
     "next": "16.3.3",
+    "nodemailer": "^11.3.0",
     "pdfjs-dist": "^5.6.205",
     "pg": "^8.18.0",
     "playwright-core": "^1.60.0",

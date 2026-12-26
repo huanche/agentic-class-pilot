@@ -1,4 +1,6 @@
 import 'reflect-metadata';
+import { TeacherBridge } from './teacher-bridge';
+import { HistoryController } from './history';
 import { Module, Get, Req, Controller } from '@nestjs/common';
 import { NestFactory, APP_GUARD } from '@nestjs/core';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
@@ -71,11 +73,11 @@ class MaterialModule {}
 class CoursewareModule {}
 @Module({ controllers: [PublicationController] })
 class PublicationModule {}
-@Module({ controllers: [LearningController] })
+@Module({ controllers: [LearningController, HistoryController] })
 class LearningModule {}
 @Module({ controllers: [AssessmentController] })
 class AssessmentModule {}
-@Module({ controllers: [ChatController] })
+@Module({ controllers: [ChatController, TeacherBridge] })
 class AgentModule {}
 @Module({ controllers: [ModelController] })
 class ModelModule {}

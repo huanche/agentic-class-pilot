@@ -114,6 +114,35 @@ export async function receipt<T>(
     throw new Failure('VERIFY_PROVIDER_RESULT');
   }
 }
+export async function userProvider(t: Task, slot: string) {
+  const origin = process.env.PLATFORM_MODEL_ORIGIN;
+  if (slot !== 'default' || !origin || config.provider === 'mock') return provider(slot);
+  const serviceKey = process.env.PILOT_MODEL_SERVICE_KEY;
+  if (!serviceKey) throw new Failure('MODEL_NOT_CONFIGURED');
+  const res = await fetch(new URL('/api/v1/internal/worker/' + t.user_id + '/model-config', origin), {
+    redirect: 'error',
+    signal: AbortSignal.timeout(5000),
+    headers: { 'x-pilot-key': serviceKey },
+  });
+  if (!res.ok) throw new Failure('MODEL_SETTINGS_UNAVAILABLE', res.status >= 500);
+  const personal = await res.json();
+  const p = provider(slot);
+  if (!personal.model) return p;
+  if (!personal.apiKey || !personal.baseUrl?.startsWith('https://'))
+    throw new Failure('MODEL_NOT_CONFIGURED');
+  const name = new URL(personal.baseUrl).hostname === 'api.deepseek.com' ? 'deepseek' : 'compatible';
+  return {
+    name,
+    apiKey: personal.apiKey as string,
+    model: {
+      ...p.model,
+      id: personal.model as string,
+      name: personal.model as string,
+      provider: name,
+      baseUrl: personal.baseUrl as string,
+    },
+  };
+}
 export async function produce(
   t: Task,
   slot: string,
@@ -121,10 +150,11 @@ export async function produce(
   sample: unknown,
   signal: AbortSignal,
 ) {
-  const p = provider(slot);
+  const p = await userProvider(t, slot);
   if (p.name === 'mock') return sample;
   const text = await receipt(t, 'content', p.name, p.model.id, async (key) => {
     const res = await fetch(p.model.baseUrl + '/chat/completions', {
+      redirect: 'error',
       method: 'POST',
       signal,
       headers: {

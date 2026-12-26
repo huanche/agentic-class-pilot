@@ -2,6 +2,8 @@ export const base = process.env.NEXT_PUBLIC_PILOT_BASE || '';
 export const linked = process.env.NEXT_PUBLIC_PLATFORM_SESSION === '1';
 export type Data = Record<string, any>;
 export const names: Record<string, string> = {
+  PUBLICATION_CHANGED: '课件已更新，请重新进入课堂',
+  INVALID_PAGE: '当前页面与发布内容不匹配',
   LOGIN_REQUIRED: '请先登录',
   INVALID_CREDENTIALS: '邮箱或密码不正确',
   ACCOUNT_EXISTS: '账号已存在',
