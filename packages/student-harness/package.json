@@ -1,6 +1,0 @@
-{
-  "name": "@pilot/student-harness",
-  "private": true,
-  "type": "module",
-  "exports": "./index.ts"
-}

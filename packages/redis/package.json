@@ -1,6 +1,0 @@
-{
-  "name": "@pilot/redis",
-  "private": true,
-  "type": "module",
-  "exports": "./index.ts"
-}

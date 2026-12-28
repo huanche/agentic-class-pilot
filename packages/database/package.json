@@ -1,6 +1,0 @@
-{
-  "name": "@pilot/database",
-  "private": true,
-  "type": "module",
-  "exports": "./index.ts"
-}

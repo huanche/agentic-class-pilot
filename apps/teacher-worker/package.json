@@ -1,8 +1,0 @@
-{
-  "name": "@pilot/teacher-worker",
-  "private": true,
-  "type": "module",
-  "scripts": {
-    "start": "cd ../.. && tsx apps/teacher-worker/main.ts"
-  }
-}

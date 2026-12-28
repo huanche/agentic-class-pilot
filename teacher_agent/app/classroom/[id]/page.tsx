@@ -5,7 +5,6 @@ import { ClassroomCaptureSurface } from '@/components/classroom-video/capture-su
 import { ClassroomMp4Export } from '@/components/classroom-video/mp4-export';
 
 import { Stage } from '@/components/stage';
-import { SlideThumbnail } from '@/components/slide-renderer/SlideThumbnail';
 import { ThemeProvider } from '@/lib/hooks/use-theme';
 import { useStageStore } from '@/lib/store';
 import { useSettingsStore } from '@/lib/store/settings';
@@ -36,12 +35,10 @@ import { isIncompleteEnhancedScene } from '@/lib/learning-skills/enhanced-course
 import { teacherReturnUrl } from '@/lib/course-space/navigation';
 import { resolveClassroomGenerationModelPolicy } from '@/lib/course-space/generation-model-policy';
 import { watchBackgroundClassroomGeneration } from '@/lib/classroom/watch-background-generation';
-import type { Scene } from '@/lib/types/stage';
 import Link from 'next/link';
 import {
   canSyncClassroomSnapshot,
   createClassroomSnapshotSyncQueue,
-  type ClassroomServerSnapshot,
   ClassroomSnapshotConflictError,
 } from '@/lib/classroom/classroom-server-sync';
 
@@ -69,7 +66,7 @@ function ClassroomDetailPage() {
   // Player-only embed (student agent iframe): hide all playback chrome so the
   // embedded viewer sees just the scene canvas. See PlaybackChromeRoot.
   const playerOnlyEmbed = searchParams.get('embedded') === 'player';
-  const readOnlyPlayer = playerOnlyEmbed || pathname.startsWith('/classroom-player/');
+  const preferServerClassroom = pathname.startsWith('/classroom-player/');
 
   const { loadFromStorage } = useStageStore();
   const syncStage = useStageStore((state) => state.stage);
@@ -79,14 +76,12 @@ function ClassroomDetailPage() {
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [editorPreview, setEditorPreview] = useState<Scene | null>(null);
   const [generationFailure, setGenerationFailure] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
 
   const generationStartedRef = useRef(false);
   const snapshotSyncRef = useRef<ReturnType<typeof createClassroomSnapshotSyncQueue> | null>(null);
   const skipServerSnapshotSyncRef = useRef(false);
-  const lastObservedSnapshotRef = useRef<ClassroomServerSnapshot | null>(null);
 
   const { generateRemaining, retrySingleOutline, stop } = useSceneGenerator({
     onSceneFailed: (outline, reason) => setGenerationFailure(`${outline.title}：${reason}`),
@@ -113,7 +108,7 @@ function ClassroomDetailPage() {
       refreshServer = false,
       background = false,
     ) => {
-      if (refreshServer && !readOnlyPlayer) await flushStageSave();
+      if (refreshServer) await flushStageSave();
       if (!isEffectCurrent()) return;
       const loadToken = claimStageSceneLoadToken();
       const isCurrent = () => isEffectCurrent() && isCurrentStageSceneLoadToken(loadToken);
@@ -121,8 +116,7 @@ function ClassroomDetailPage() {
 
       await runClassroomLoad({
         classroomId,
-        preferServerClassroom: readOnlyPlayer,
-        readOnly: readOnlyPlayer,
+        preferServerClassroom,
         shouldRefreshFromServer: () =>
           refreshServer || hasPendingClassroomGeneration(useStageStore.getState()),
         loadToken,
@@ -133,18 +127,15 @@ function ClassroomDetailPage() {
         getCurrentStage: () => useStageStore.getState().stage,
         fetchClassroom: async (id, shouldConvert, replaceExisting) => {
           const { stage: stageBeforeRead, scenes: scenesBeforeRead } = useStageStore.getState();
-          const classroom = await (readOnlyPlayer
+          const classroom = await (playerOnlyEmbed
             ? fetchClassroomForPlayer(id)
             : defaultClassroomLoadDeps.fetchClassroom(
                 id,
                 shouldConvert,
                 {},
                 replaceExisting || refreshServer,
-                embeddedCourseWorkspace && !background
-                  ? ({ scenes }) => setEditorPreview(scenes[0] ?? null)
-                  : undefined,
               ));
-          if (classroom && !readOnlyPlayer) {
+          if (classroom && !playerOnlyEmbed) {
             const current = useStageStore.getState();
             // Keep edits made while the server read/conversion was in flight.
             // The next serial refresh flushes them before reading again.
@@ -164,6 +155,7 @@ function ClassroomDetailPage() {
                 ]),
               );
             if (
+              (refreshServer || !preferServerClassroom) &&
               current.stage?.id === id &&
               versions(current.scenes) === versions(classroom.scenes) &&
               JSON.stringify(current.stage.generationPlan) ===
@@ -189,7 +181,7 @@ function ClassroomDetailPage() {
             applyStageAndScenes: (stage, scenes, options) =>
               applyClassroomStageAndScenes(stage, scenes, {
                 ...options,
-                persist: !readOnlyPlayer,
+                persist: !playerOnlyEmbed,
                 preserveMode: refreshServer,
               }),
           });
@@ -213,7 +205,7 @@ function ClassroomDetailPage() {
       });
       if (refreshError) throw new Error(refreshError);
     },
-    [classroomId, embeddedCourseWorkspace, loadFromStorage, readOnlyPlayer],
+    [classroomId, embeddedCourseWorkspace, loadFromStorage, playerOnlyEmbed, preferServerClassroom],
   );
 
   useEffect(() => {
@@ -222,12 +214,10 @@ function ClassroomDetailPage() {
     /* eslint-disable react-hooks/set-state-in-effect -- Course switch must hide stale Stage before async load */
     setLoading(true);
     setError(null);
-    setEditorPreview(null);
     setGenerationFailure(null);
     /* eslint-enable react-hooks/set-state-in-effect */
     generationStartedRef.current = false;
     skipServerSnapshotSyncRef.current = false;
-    lastObservedSnapshotRef.current = null;
 
     // Clear previous classroom's media tasks to prevent cross-classroom contamination.
     // Placeholder IDs (gen_img_1, gen_vid_1) are NOT globally unique across stages,
@@ -280,7 +270,6 @@ function ClassroomDetailPage() {
   }, [error, loading, pendingServerJobId, loadClassroom]);
 
   useEffect(() => {
-    if (readOnlyPlayer) return;
     let cancelled = false;
     const queue = createClassroomSnapshotSyncQueue(undefined, (syncError) => {
       if (syncError instanceof ClassroomSnapshotConflictError) {
@@ -301,23 +290,23 @@ function ClassroomDetailPage() {
       queue.dispose();
       snapshotSyncRef.current = null;
     };
-  }, [classroomId, loadClassroom, readOnlyPlayer, stop]);
+  }, [classroomId, loadClassroom, stop]);
 
   // Course-space generation enters after the first scene. Save each new scene
   // to the server as it arrives, as well as subsequent teacher edits; the
   // student player reads this server copy rather than browser IndexedDB.
   useEffect(() => {
-    if (loading || error || readOnlyPlayer) return;
+    if (loading || error || playerOnlyEmbed) return;
     // Loading newer server pages is a read. Echoing a partial read back could
     // replace pages another window generated after that read.
-    const fromServer = skipServerSnapshotSyncRef.current;
-    skipServerSnapshotSyncRef.current = false;
+    if (skipServerSnapshotSyncRef.current) {
+      skipServerSnapshotSyncRef.current = false;
+      return;
+    }
     const snapshot = { stage: syncStage, scenes: syncScenes, generationComplete };
     if (!canSyncClassroomSnapshot(classroomId, snapshot)) return;
-    const { stage, scenes } = snapshot;
-    lastObservedSnapshotRef.current = { stage, scenes };
-    if (!fromServer) snapshotSyncRef.current?.enqueue({ stage, scenes });
-  }, [classroomId, error, generationComplete, loading, readOnlyPlayer, syncScenes, syncStage]);
+    snapshotSyncRef.current?.enqueue({ stage: snapshot.stage, scenes: snapshot.scenes });
+  }, [classroomId, error, generationComplete, loading, playerOnlyEmbed, syncScenes, syncStage]);
 
   useEffect(() => {
     if (!embeddedCourseWorkspace) return;
@@ -347,12 +336,7 @@ function ClassroomDetailPage() {
           }
           if (!canSyncClassroomSnapshot(classroomId, state)) throw new Error('课件尚未完整生成');
           if (!snapshotSyncRef.current) throw new Error('课件同步尚未就绪');
-          const last = lastObservedSnapshotRef.current;
-          if (!last || last.stage !== state.stage || last.scenes !== state.scenes) {
-            const snapshot = { stage: state.stage, scenes: state.scenes };
-            lastObservedSnapshotRef.current = snapshot;
-            snapshotSyncRef.current.enqueue(snapshot);
-          }
+          snapshotSyncRef.current.enqueue({ stage: state.stage, scenes: state.scenes });
           await snapshotSyncRef.current.drain();
           window.parent.postMessage({ ...message, event: 'saved' }, location.origin);
         } catch (e) {
@@ -375,7 +359,7 @@ function ClassroomDetailPage() {
 
   // Auto-resume generation for pending outlines
   useEffect(() => {
-    if (loading || error || readOnlyPlayer || generationStartedRef.current) return;
+    if (loading || error || playerOnlyEmbed || generationStartedRef.current) return;
 
     const state = useStageStore.getState();
     const { outlines, scenes, stage, generationComplete } = state;
@@ -490,9 +474,7 @@ function ClassroomDetailPage() {
         log.warn('[Classroom] Media generation resume error:', err);
       });
     }
-  }, [loading, error, generateRemaining, readOnlyPlayer, embeddedCourseWorkspace, returnTo]);
-
-  const preview = editorPreview?.stageId === classroomId ? editorPreview : null;
+  }, [loading, error, generateRemaining, playerOnlyEmbed, embeddedCourseWorkspace, returnTo]);
 
   return (
     <ThemeProvider>
@@ -541,55 +523,37 @@ function ClassroomDetailPage() {
               </button>
             </div>
           )}
-          {loading || error ? (
-            <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 bg-muted/30 p-4 text-center">
-              {preview?.content.type === 'slide' && (
-                <div
-                  className="w-full max-w-2xl overflow-hidden rounded-lg border bg-white shadow-sm"
-                  style={{ aspectRatio: 1 / (preview.content.canvas.viewportRatio || 0.5625) }}
-                  aria-label={preview.title}
-                >
-                  <SlideThumbnail
-                    slide={preview.content.canvas}
-                    viewportRatio={preview.content.canvas.viewportRatio || 0.5625}
-                  />
-                </div>
-              )}
-              <p
-                role={error ? 'alert' : 'status'}
-                className={error ? 'text-destructive' : 'text-muted-foreground'}
-              >
-                {error || (preview ? '正在准备编辑资源，可先全屏打开观看' : '正在加载课堂…')}
-              </p>
-              {error && (
+          {loading ? (
+            <div className="flex-1 flex items-center justify-center bg-gray-50 dark:bg-gray-900">
+              <div className="text-center text-muted-foreground">
+                <p>Loading classroom...</p>
+              </div>
+            </div>
+          ) : error ? (
+            <div className="flex-1 flex items-center justify-center bg-gray-50 dark:bg-gray-900">
+              <div className="text-center">
+                <p className="text-destructive mb-4">Error: {error}</p>
                 <button
-                  type="button"
                   onClick={() => {
                     setError(null);
                     setLoading(true);
-                    void loadClassroom();
+                    loadClassroom();
                   }}
-                  className="rounded-md bg-primary px-4 py-2 text-primary-foreground hover:bg-primary/90"
+                  className="px-4 py-2 bg-primary text-primary-foreground rounded-md hover:bg-primary/90"
                 >
-                  重新加载
+                  Retry
                 </button>
-              )}
+              </div>
             </div>
           ) : (
             <>
-              {embeddedCourseWorkspace && (
-                <>
-                  <span hidden data-classroom-editor-ready={classroomId} />
-                  <EmbeddedSettingsSync />
-                </>
-              )}
+              {embeddedCourseWorkspace && <EmbeddedSettingsSync />}
               <Stage
                 onRetryOutline={async (outlineId) => {
                   setGenerationFailure(null);
                   await retrySingleOutline(outlineId);
                 }}
                 forceEditMode={embeddedCourseWorkspace}
-                readOnly={readOnlyPlayer}
                 videoOnly={playerOnlyEmbed}
                 hidePlaybackTiming={searchParams.get('replay') === '1'}
               />

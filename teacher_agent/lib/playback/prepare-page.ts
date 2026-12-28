@@ -48,7 +48,6 @@ async function waitImage(url: string, signal: AbortSignal) {
   } finally {
     if (signal.aborted) image.removeAttribute('src');
   }
-  return image;
 }
 
 function replaceVideoUrls(value: unknown, videos: ReadonlyMap<string, string>): unknown {
@@ -70,11 +69,9 @@ export async function preparePlaybackPage(
   const signal = AbortSignal.any([outerSignal, controller.signal, AbortSignal.timeout(55_000)]);
   const audio = new Map<string, Blob>();
   const videos = new Map<string, string>();
-  const images: HTMLImageElement[] = [];
   const release = () => {
     for (const url of videos.values()) URL.revokeObjectURL(url);
     videos.clear();
-    images.length = 0;
   };
   const isNative = Boolean(nativePptxPage(stage, scene));
   const work: Array<() => Promise<unknown>> = [];
@@ -121,9 +118,7 @@ export async function preparePlaybackPage(
           throw new Error('本页有无法读取的媒体，请重试');
         }
         if (kind !== 'video') {
-          const image = await waitImage(url, signal);
-          signal.throwIfAborted();
-          images.push(image);
+          await waitImage(url, signal);
           return;
         }
         const blob = await fetchPlaybackBytes(url, signal);

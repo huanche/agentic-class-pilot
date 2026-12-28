@@ -162,7 +162,6 @@ interface AgentLookupResult {
 export interface RunClassroomLoadArgs<TMediaTasks = unknown> {
   classroomId: string;
   preferServerClassroom?: boolean;
-  readOnly?: boolean;
   shouldRefreshFromServer?: () => boolean;
   loadToken: StageSceneLoadToken;
   isCurrent: () => boolean;
@@ -221,7 +220,6 @@ export function resetLegacyAgentFallbackProbes(): void {
 export async function runClassroomLoad<TMediaTasks = unknown>({
   classroomId,
   preferServerClassroom = false,
-  readOnly = false,
   shouldRefreshFromServer = () => false,
   loadToken,
   isCurrent,
@@ -250,12 +248,7 @@ export async function runClassroomLoad<TMediaTasks = unknown>({
     const serverBackedCache =
       cachedStage?.id === classroomId &&
       Boolean(cachedStage.nativePptx || cachedStage.generationPlan?.serverJobId);
-    if (
-      preferServerClassroom ||
-      cachedStage?.id !== classroomId ||
-      serverBackedCache ||
-      shouldRefreshFromServer()
-    ) {
+    if (preferServerClassroom || !cachedStage || serverBackedCache || shouldRefreshFromServer()) {
       log.info('Loading current server classroom snapshot:', classroomId);
       // The fetch path converts and commits under the per-stage document lock.
       // Once it returns, the document owns every allocation; a later
@@ -276,21 +269,18 @@ export async function runClassroomLoad<TMediaTasks = unknown>({
           return;
         }
         log.info('Loaded from server-side storage:', classroomId);
-      } else if (preferServerClassroom || cachedStage?.id !== classroomId) {
+      } else if (preferServerClassroom) {
         setError('无法加载服务器上的课堂内容');
-        return;
       }
     }
 
     if (!isCurrent()) return;
-    if (!readOnly) {
-      const mediaTasks = await loadRestoredMediaTasks(classroomId);
-      if (!isCurrent()) {
-        discardRestoredMediaTasks(mediaTasks);
-        return;
-      }
-      applyRestoredMediaTasks(mediaTasks);
+    const mediaTasks = await loadRestoredMediaTasks(classroomId);
+    if (!isCurrent()) {
+      discardRestoredMediaTasks(mediaTasks);
+      return;
     }
+    applyRestoredMediaTasks(mediaTasks);
 
     // ── Roster hydration: the stage document is the source of truth ──
     // The legacy IndexedDB mirror is consulted as a read-only, per-stage
@@ -314,7 +304,6 @@ export async function runClassroomLoad<TMediaTasks = unknown>({
       stageForRoster?.id === classroomId ? stageForRoster.generatedAgentConfigs : undefined;
     let effectiveConfigs = documentConfigs ?? [];
     if (
-      !readOnly &&
       stageForRoster?.id === classroomId &&
       rosterNeedsLegacyFallback(documentConfigs) &&
       !fruitlessLegacyProbeStageIds.has(classroomId)
@@ -383,16 +372,23 @@ export async function fetchClassroomFromApi(
   shouldConvert: () => boolean = () => true,
   deps: DocumentMigrationDeps = {},
   replaceExisting = false,
-  onServerSnapshot?: (payload: ClassroomPayload) => void,
 ): Promise<ClassroomPayload | null> {
-  const payload = await fetchClassroomForPlayer(classroomId);
-  if (!payload) return null;
+  const res = await fetch(`/api/classroom?id=${encodeURIComponent(classroomId)}`, {
+    cache: 'no-store',
+  });
+  if (!res.ok) return null;
+
+  const json = (await res.json()) as {
+    success?: boolean;
+    classroom?: ClassroomPayload;
+  };
+  if (!json.success || !json.classroom) return null;
   // A stale request must not enter the allocation/commit critical section:
   // the caller discards this payload, so no side effects may be produced.
   // The unconverted payload carries none, and the document load path retries
   // conversion on the next open.
+  const payload = json.classroom;
   if (!shouldConvert()) return payload;
-  onServerSnapshot?.(payload);
   // A server classroom payload is a pre-conversion transport: its speech
   // actions still carry the serving URL beside a derived audioId, and its
   // media bytes live behind that URL, not in any local store. Convert before
@@ -486,23 +482,14 @@ export async function fetchClassroomFromApi(
   }
 }
 
-/** Read the server snapshot without importing media into the browser document. */
+/** The read-only student embed streams narration from audioUrl on demand. */
 export async function fetchClassroomForPlayer(
   classroomId: string,
 ): Promise<ClassroomPayload | null> {
-  const signal = AbortSignal.timeout(15_000);
-  try {
-    const res = await fetch(`/api/classroom?id=${encodeURIComponent(classroomId)}`, {
-      cache: 'no-store',
-      signal,
-    });
-    if (!res.ok) return null;
-    const json = (await res.json()) as { success?: boolean; classroom?: ClassroomPayload };
-    return json.success && json.classroom ? json.classroom : null;
-  } catch (error) {
-    if (signal.aborted) throw new Error('课堂加载超时，请重试');
-    throw error;
-  }
+  const res = await fetch(`/api/classroom?id=${encodeURIComponent(classroomId)}`);
+  if (!res.ok) return null;
+  const json = (await res.json()) as { success?: boolean; classroom?: ClassroomPayload };
+  return json.success && json.classroom ? json.classroom : null;
 }
 
 export function applyClassroomStageAndScenes(

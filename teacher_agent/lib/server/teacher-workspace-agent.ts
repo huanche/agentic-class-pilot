@@ -97,12 +97,15 @@ export async function refreshTeacherWorkspacePlugins(courseId: string) {
 }
 
 function runHarness(input: { workspace: string; sessionId: string; prompt: string }) {
-  if (!process.env.PLATFORM_AUTH_URL || !process.env.PLATFORM_SERVICE_KEY) return Promise.resolve<string | null>(null);
-  const bridge = path.join(process.cwd(), 'scripts', 'pilot-harness.mjs');
+  const python = process.env.DEEPSEEK_HARNESS_PYTHON;
+  const bridge =
+    process.env.DEEPSEEK_HARNESS_BRIDGE ||
+    path.join(process.cwd(), 'scripts', 'deepseek-harness-bridge.py');
+  if (!python) return Promise.resolve<string | null>(null);
   return new Promise<string>((resolve, reject) => {
-    const child = spawn(process.execPath, [bridge], {
+    const child = spawn(python, [bridge], {
       cwd: input.workspace,
-      env: { PLATFORM_AUTH_URL: process.env.PLATFORM_AUTH_URL, PLATFORM_SERVICE_KEY: process.env.PLATFORM_SERVICE_KEY, DSH_SESSION_ID: input.sessionId },
+      env: { ...process.env, DSH_WORKSPACE: input.workspace, DSH_SESSION_ID: input.sessionId },
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
@@ -232,7 +235,7 @@ export async function runTeacherWorkspaceAgent(input: {
       if (harnessText) return { text: harnessText, mode: 'deepseek-harness' as TeacherAgentMode };
     } catch (error) {
       console.warn(
-        '[teacher-workspace] Pi Agent bridge unavailable:',
+        '[teacher-workspace] DeepSeek Harness unavailable, using compatible route:',
         error,
       );
     }

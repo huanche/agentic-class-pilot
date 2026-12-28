@@ -15,8 +15,6 @@ import { ClassroomCompletePageConnected } from '@/components/scene-renderers/cla
 
 interface CanvasAreaProps extends CanvasToolbarProps {
   readonly currentScene: Scene | null;
-  readonly currentSceneNative?: boolean;
-  readonly preloadNativeScene?: Scene;
   readonly mode: StageMode;
   readonly playbackBlocked: boolean;
   readonly studentPlayer?: boolean;
@@ -29,8 +27,6 @@ interface CanvasAreaProps extends CanvasToolbarProps {
 
 export function CanvasArea({
   currentScene,
-  currentSceneNative,
-  preloadNativeScene,
   currentSceneIndex,
   scenesCount,
   mode,
@@ -93,9 +89,6 @@ export function CanvasArea({
     [showControls, isLiveSession, onPlayPause, currentScene?.type],
   );
 
-  // A warmed native iframe must stay mounted as its page becomes active.
-  const renderedScenes = [currentScene, preloadNativeScene];
-
   return (
     <div
       inert={playbackBlocked}
@@ -128,24 +121,13 @@ export function CanvasArea({
           </div>
 
           {/* Scene Content */}
-          {renderedScenes.map((scene) => {
-            if (!scene) return null;
-            const preloading = scene.id !== currentScene?.id;
-            if (whiteboardOpen && !preloading && !currentSceneNative) return null;
-            const hidden = preloading || whiteboardOpen;
-            return (
-              <div
-                key={scene.id}
-                className={cn('absolute inset-0', hidden && 'invisible pointer-events-none')}
-                aria-hidden={hidden || undefined}
-                inert={hidden}
-              >
-                <SceneProvider playbackContent={scene.content}>
-                  <SceneRenderer scene={scene} mode={mode} studentPlayer={studentPlayer} />
-                </SceneProvider>
-              </div>
-            );
-          })}
+          {currentScene && !whiteboardOpen && (
+            <div className="absolute inset-0">
+              <SceneProvider playbackContent={currentScene.content}>
+                <SceneRenderer scene={currentScene} mode={mode} studentPlayer={studentPlayer} />
+              </SceneProvider>
+            </div>
+          )}
 
           {/* Pending Scene Loading / Completion Overlay */}
           <AnimatePresence>

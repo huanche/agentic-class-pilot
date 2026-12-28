@@ -1,6 +1,0 @@
-{
-  "name": "@pilot/courseware",
-  "private": true,
-  "type": "module",
-  "exports": "./index.ts"
-}

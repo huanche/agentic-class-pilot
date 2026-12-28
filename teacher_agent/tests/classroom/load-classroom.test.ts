@@ -163,25 +163,6 @@ beforeEach(() => {
 });
 
 describe('runClassroomLoad', () => {
-  it('opens a read-only server preview without waiting for editor media or roster migration', async () => {
-    const stage = makeStage('stage-a');
-    const { deps } = makeDeps({
-      preferServerClassroom: true,
-      readOnly: true,
-      getCurrentStage: () => stage,
-      fetchClassroom: vi.fn().mockResolvedValue({ stage, scenes: [makeScene('page-1', stage.id)] }),
-      applyFallbackScenes: vi.fn().mockResolvedValue(true),
-    });
-
-    await runClassroomLoad(deps);
-
-    expect(deps.applyFallbackScenes).toHaveBeenCalledOnce();
-    expect(deps.loadFromStorage).not.toHaveBeenCalled();
-    expect(deps.loadRestoredMediaTasks).not.toHaveBeenCalled();
-    expect(deps.loadLegacyAgentFallbacks).not.toHaveBeenCalled();
-    expect(deps.setLoading).toHaveBeenCalledWith(false);
-  });
-
   it('revalidates a completed native classroom instead of indefinitely trusting its browser cache', async () => {
     const { deps, setStage } = makeDeps();
     const stage = {

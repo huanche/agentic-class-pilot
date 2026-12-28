@@ -58,8 +58,7 @@ function harnessProcess(text: string, exitCode = 0) {
 describe('teacher workspace agent model and search context', () => {
   beforeEach(() => {
     vi.resetAllMocks();
-    vi.stubEnv('PLATFORM_AUTH_URL', 'http://127.0.0.1:35480');
-    vi.stubEnv('PLATFORM_SERVICE_KEY', 'test-only');
+    vi.stubEnv('DEEPSEEK_HARNESS_PYTHON', 'mock-python');
     mocks.mkdir.mockResolvedValue(undefined);
     mocks.writeFile.mockResolvedValue(undefined);
     mocks.readServerCourse.mockResolvedValue({
@@ -111,7 +110,7 @@ describe('teacher workspace agent model and search context', () => {
   });
 
   it('uses the existing stage when Harness and optional modelConfig are not configured', async () => {
-    vi.stubEnv('PLATFORM_AUTH_URL', '');
+    vi.stubEnv('DEEPSEEK_HARNESS_PYTHON', '');
     await runTeacherWorkspaceAgent(input);
     expect(mocks.spawn).not.toHaveBeenCalled();
     expect(mocks.resolveModel).toHaveBeenCalledWith({ stage: 'generate-classroom' });
@@ -119,7 +118,7 @@ describe('teacher workspace agent model and search context', () => {
   });
 
   it('bounds web context to 24000 characters and preserves source guidance in compatible mode', async () => {
-    vi.stubEnv('PLATFORM_AUTH_URL', '');
+    vi.stubEnv('DEEPSEEK_HARNESS_PYTHON', '');
     const prefix = 'https://source.example/article\n';
     const bounded = prefix + 'W'.repeat(24000 - prefix.length);
     await runTeacherWorkspaceAgent({ ...input, webContext: bounded + 'TRUNCATED_SENTINEL' });

@@ -1,6 +1,0 @@
-{
-  "name": "@pilot/contracts",
-  "private": true,
-  "type": "module",
-  "exports": "./index.ts"
-}
