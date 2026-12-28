@@ -104,9 +104,6 @@ if FRONTEND_DIR.exists():
             raise HTTPException(status_code=404, detail="Not Found")
 
         frontend_root = FRONTEND_DIR.resolve()
-        # LinkLab 是独立静态实验，短链接不经过平台 SPA 的登录跳转。
-        if frontend_path in {"linklab", "linklab/"}:
-            frontend_path = "linklab/index.html"
         requested = (frontend_root / frontend_path).resolve()
         try:
             requested.relative_to(frontend_root)
