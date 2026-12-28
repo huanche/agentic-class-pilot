@@ -7,6 +7,12 @@ agenticclasspilot.com {
     bind 10.1.0.4
   encode zstd gzip
 
+  # 独立实验入口只匹配这两个路径，不经过工作台登录跳转。
+  @linklab path /linklab /linklab/
+  handle @linklab {
+    reverse_proxy host.docker.internal:8080
+  }
+
   # Stable public prefixes. The upstream services keep their native paths,
   # which keeps this gateway independent from their business code.
   handle /teacher {
